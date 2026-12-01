@@ -1784,8 +1784,9 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				// message failed to decrypt
 				if (msg.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT && msg.category !== 'peer') {
 					if (msg?.messageStubParameters?.[0] === MISSING_KEYS_ERROR_TEXT) {
+						logger.debug({ msgId: msg.key.id }, 'message missing keys, clean ack')
 						acked = true
-						return sendMessageAck(node, NACK_REASONS.ParsingError)
+						return sendMessageAck(node)
 					}
 
 					if (msg.messageStubParameters?.[0] === NO_MESSAGE_FOUND_ERROR_TEXT) {
@@ -1851,6 +1852,12 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 						await sendMessageAck(node)
 						// Don't return — fall through to upsertMessage so the stub is emitted
 					} else {
+						if (msg.key.fromMe) {
+							logger.debug({ key: msg.key }, 'undecryptable fromMe message: acking without a retry receipt')
+							acked = true
+							return sendMessageAck(node)
+						}
+
 						// Skip retry for expired status messages (>24h old)
 						if (isJidStatusBroadcast(msg.key.remoteJid!)) {
 							const messageAge = unixTimestampSeconds() - toNumber(msg.messageTimestamp)
@@ -2139,8 +2146,11 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 			ignoreJid = !isNodeFromMe || isJidGroup(attrs.from) ? attrs.from : attrs.recipient
 		}
 
-		if (ignoreJid && ignoreJid !== S_WHATSAPP_NET && shouldIgnoreJid(ignoreJid)) {
-			await sendMessageAck(node, type === 'message' ? NACK_REASONS.UnhandledError : undefined)
+		if (
+			(ignoreJid && ignoreJid !== S_WHATSAPP_NET && shouldIgnoreJid(ignoreJid)) ||
+			(type === 'message' && node.attrs.recipient && node.attrs.recipient !== S_WHATSAPP_NET && shouldIgnoreJid(node.attrs.recipient))
+		) {
+			await sendMessageAck(node)
 			return
 		}
 
