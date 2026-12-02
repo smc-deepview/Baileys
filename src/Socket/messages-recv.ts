@@ -1,4 +1,3 @@
-import NodeCache from '@cacheable/node-cache'
 import { Boom } from '@hapi/boom'
 import { randomBytes } from 'crypto'
 import Long from 'long'
@@ -50,6 +49,7 @@ import {
 	NO_MESSAGE_FOUND_ERROR_TEXT,
 	normalizeMessageContent,
 	SERVER_ERROR_CODES,
+	SimpleTTLLRUCache,
 	toNumber,
 	unixTimestampSeconds,
 	xmppPreKey,
@@ -148,24 +148,21 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 	const msgRetryCache =
 		config.msgRetryCounterCache ||
-		new NodeCache<number>({
-			stdTTL: DEFAULT_CACHE_TTLS.MSG_RETRY, // 1 hour
-			useClones: false,
-			maxKeys: 10000 // Limit to 10k retry entries to prevent memory leak
+		new SimpleTTLLRUCache<number>({
+			max: 10_000, // Limit to 10k retry entries to prevent memory leak
+			ttlMs: DEFAULT_CACHE_TTLS.MSG_RETRY * 1000 // 1 hour
 		})
 	const callOfferCache =
 		config.callOfferCache ||
-		new NodeCache<WACallEvent>({
-			stdTTL: DEFAULT_CACHE_TTLS.CALL_OFFER, // 5 mins
-			useClones: false,
-			maxKeys: 1000 // Limit to 1k call offers to prevent memory leak
+		new SimpleTTLLRUCache<WACallEvent>({
+			max: 1000, // Limit to 1k call offers to prevent memory leak
+			ttlMs: DEFAULT_CACHE_TTLS.CALL_OFFER * 1000 // 5 mins
 		})
 
 	// Debounce identity-change session refreshes per JID to avoid bursts
-	const identityAssertDebounce = new NodeCache<boolean>({ 
-		stdTTL: 5, 
-		useClones: false,
-		maxKeys: 1000 // Limit to 1k identity assertions to prevent memory leak
+	const identityAssertDebounce = new SimpleTTLLRUCache<boolean>({
+		max: 1000, // Limit to 1k identity assertions to prevent memory leak
+		ttlMs: 5_000 // 5 seconds
 	})
 
 	let sendActiveReceipts = false
@@ -1781,8 +1778,21 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 					messageRetryManager.addRecentMessage(msg.key.remoteJid, msg.key.id, msg.message)
 				}
 
+				let histSyncReceiptJid: string | undefined
+
 				// message failed to decrypt
-				if (msg.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT && msg.category !== 'peer') {
+				if (msg.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT) {
+					if (msg.category === 'peer') {
+						// Peer protocol stanzas (history sync, app-state keys, PDO responses)
+						// must never trigger retry receipts or placeholder-resend loops, and
+						// must not receive a peer_msg delivery receipt when decryption failed.
+						logger.debug(
+							{ key: msg.key, params: msg.messageStubParameters },
+							'undecryptable peer message: acking without peer_msg or retry receipt'
+						)
+						acked = true
+						return sendMessageAck(node)
+					}
 					if (msg?.messageStubParameters?.[0] === MISSING_KEYS_ERROR_TEXT) {
 						logger.debug({ msgId: msg.key.id }, 'message missing keys, clean ack')
 						acked = true
@@ -1922,11 +1932,11 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 						acked = true
 						await sendReceipt(msg.key.remoteJid!, participant!, [msg.key.id!], type)
 
-						// send ack for history message
+						// Defer hist_sync receipt until after upsertMessage processes the history blob
+						// so failed downloads/processing are not confirmed to the primary device.
 						const isAnyHistoryMsg = getHistoryMsg(msg.message!)
 						if (isAnyHistoryMsg) {
-							const jid = jidNormalizedUser(msg.key.remoteJid!)
-							await sendReceipt(jid, undefined, [msg.key.id!], 'hist_sync') // TODO: investigate
+							histSyncReceiptJid = jidNormalizedUser(msg.key.remoteJid!)
 						}
 					} else {
 						acked = true
@@ -1938,12 +1948,16 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				cleanMessage(msg, authState.creds.me!.id, authState.creds.me!.lid!)
 
 				await upsertMessage(msg, node.attrs.offline ? 'append' : 'notify')
+
+				if (histSyncReceiptJid) {
+					await sendReceipt(histSyncReceiptJid, undefined, [msg.key.id!], 'hist_sync')
+				}
 			})
 		} catch (error) {
-			logger.error({ error, node: binaryNodeToString(node) }, 'error in handling message')
+			logger.error({ err: error, node: binaryNodeToString(node) }, 'error in handling message')
 			if (!acked) {
 				await sendMessageAck(node, NACK_REASONS.UnhandledError).catch(ackErr =>
-					logger.error({ ackErr }, 'failed to ack message after error')
+					logger.error({ err: ackErr }, 'failed to ack message after error')
 				)
 			}
 		}

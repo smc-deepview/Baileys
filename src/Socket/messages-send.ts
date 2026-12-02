@@ -1,4 +1,3 @@
-import NodeCache from '@cacheable/node-cache'
 import { Boom } from '@hapi/boom'
 import { proto } from '../../WAProto/index.js'
 import { DEFAULT_CACHE_TTLS, WA_DEFAULT_EPHEMERAL } from '../Defaults'
@@ -7,6 +6,7 @@ import type {
 	MessageReceiptType,
 	MessageRelayOptions,
 	MiscMessageGenerationOptions,
+	PossiblyExtendedCacheStore,
 	SocketConfig,
 	WAMessage,
 	WAMessageKey
@@ -33,6 +33,7 @@ import {
 	MessageRetryManager,
 	normalizeMessageContent,
 	parseAndInjectE2ESessions,
+	SimpleTTLLRUCache,
 	unixTimestampSeconds
 } from '../Utils'
 import { getUrlInfo } from '../Utils/link-preview'
@@ -105,12 +106,11 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 	 */
 	const inFlightTcTokenIssuance = new Set<string>()
 
-	const userDevicesCache =
+	const userDevicesCache: PossiblyExtendedCacheStore =
 		config.userDevicesCache ||
-		new NodeCache<JidWithDevice[]>({
-			stdTTL: DEFAULT_CACHE_TTLS.USER_DEVICES, // 5 minutes
-			useClones: false,
-			maxKeys: 5000 // Limit to 5k user device entries to prevent memory leak
+		new SimpleTTLLRUCache<JidWithDevice[]>({
+			max: 5000, // Limit to 5k user device entries to prevent memory leak
+			ttlMs: DEFAULT_CACHE_TTLS.USER_DEVICES * 1000 // 5 minutes
 		})
 	/** Serializes writes to userDevicesCache across USync refresh and device-notification handling. */
 	const devicesMutex = makeMutex()

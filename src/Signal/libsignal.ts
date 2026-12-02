@@ -20,7 +20,7 @@ import { SenderKeyName } from './Group/sender-key-name'
 import { SenderKeyRecord } from './Group/sender-key-record'
 import { GroupCipher, GroupSessionBuilder, SenderKeyDistributionMessage } from './Group'
 import { LIDMappingStore } from './lid-mapping'
-import NodeCache from '@cacheable/node-cache'
+import { SimpleTTLLRUCache } from '../Utils/ttl-lru-cache'
 
 /** Extract identity key from PreKeyWhisperMessage for identity change detection */
 function extractIdentityFromPkmsg(ciphertext: Uint8Array): Uint8Array | undefined {
@@ -56,10 +56,9 @@ export function makeLibSignalRepository(
 	const storage = signalStorage(auth, lidMapping)
 
 	const parsedKeys = auth.keys as SignalKeyStoreWithTransaction
-	const migratedSessionCache = new NodeCache<true>({
-		stdTTL: 60 * 60, //1h
-		useClones: false,
-		maxKeys: 5000 // Limit migrated session tracking
+	const migratedSessionCache = new SimpleTTLLRUCache<boolean>({
+		max: 5000, // Limit migrated session tracking
+		ttlMs: 3_600_000 // 1h
 	})
 
 	const ensureSenderKeyAndCreateSkdm = async (group: string, meId: string) => {
@@ -75,10 +74,9 @@ export function makeLibSignalRepository(
 	}
 
 	// Cache for recent migration attempts to deduplicate burst calls
-	const recentMigrationAttempts = new NodeCache<true>({
-		stdTTL: 60, // 1 minute - just to dedupe bursts
-		useClones: false,
-		maxKeys: 1000
+	const recentMigrationAttempts = new SimpleTTLLRUCache<boolean>({
+		max: 1000,
+		ttlMs: 60_000 // 1 minute - just to dedupe bursts
 	})
 
 	/**
@@ -287,9 +285,6 @@ export function makeLibSignalRepository(
 		},
 
 		close() {
-			// .close() releases NodeCache's internal check-period setInterval.
-			// .clear()/.flushAll() only drop entries — the timer would leak,
-			// accumulating one zombie timer per closed socket.
 			migratedSessionCache.close()
 			recentMigrationAttempts.close()
 			lidMapping.close()

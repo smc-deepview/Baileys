@@ -97,7 +97,7 @@ export class MessageRetryManager {
 	private baseKeys = new LRUCache<string, Uint8Array>({
 		max: 1024,
 		ttl: 15 * 60 * 1000,
-		ttlAutopurge: true
+		ttlAutopurge: false
 	})
 	private consecutiveFailures = new NodeCache<ConsecutiveFailureInfo>({
 		stdTTL: CONSECUTIVE_FAILURE_TTL,

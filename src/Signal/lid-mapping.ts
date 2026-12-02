@@ -1,13 +1,12 @@
 import type { LIDMapping, SignalKeyStoreWithTransaction } from '../Types'
 import type { ILogger } from '../Utils/logger'
+import { SimpleTTLLRUCache } from '../Utils/ttl-lru-cache'
 import { isHostedPnUser, isLidUser, isPnUser, jidDecode, jidNormalizedUser, WAJIDDomains } from '../WABinary'
-import NodeCache from '@cacheable/node-cache'
 
 export class LIDMappingStore {
-	private readonly mappingCache = new NodeCache<string>({
-		stdTTL: 60 * 60, //1h
-		useClones: false,
-		maxKeys: 10000 // Limit to 10k LID mappings to prevent memory growth
+	private readonly mappingCache = new SimpleTTLLRUCache<string>({
+		max: 20_000, // Handles 10k+ LID contacts with LRU eviction and zero idle timers
+		ttlMs: 3_600_000 // 1h
 	})
 	private readonly keys: SignalKeyStoreWithTransaction
 	private readonly logger: ILogger
@@ -333,9 +332,7 @@ export class LIDMappingStore {
 	}
 
 	/**
-	 * Close the cache and release resources.
-	 * Uses NodeCache.close() to release the check-period setInterval;
-	 * .clear()/.flushAll() would leak the timer.
+	 * Close the cache and release cached entries.
 	 */
 	close(): void {
 		this.mappingCache.close()

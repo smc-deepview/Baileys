@@ -44,4 +44,57 @@ describe('LIDMappingStore', () => {
 			expect(result).toBeNull()
 		})
 	})
+
+	describe('large-scale mapping bursts (>10,000 mappings)', () => {
+		it('stores and resolves >10,000 mappings without throwing ECACHEFULL', async () => {
+			const db = new Map<string, string>()
+			const backedKeys: SignalKeyStoreWithTransaction = {
+				get: jest.fn(async (_type: keyof SignalDataTypeMap, ids: string[]) => {
+					const out: Record<string, string> = {}
+					for (const id of ids) {
+						const val = db.get(id)
+						if (val) {
+							out[id] = val
+						}
+					}
+
+					return out as any
+				}) as SignalKeyStoreWithTransaction['get'],
+				set: jest.fn(async (data: { 'lid-mapping'?: Record<string, string | null> }) => {
+					const entries = data['lid-mapping']
+					if (entries) {
+						for (const [k, v] of Object.entries(entries)) {
+							if (v) {
+								db.set(k, v)
+							}
+						}
+					}
+				}) as SignalKeyStoreWithTransaction['set'],
+				transaction: jest.fn(async <T>(work: () => Promise<T>) => await work()) as SignalKeyStoreWithTransaction['transaction'],
+				isInTransaction: jest.fn(() => false)
+			}
+
+			const store = new LIDMappingStore(backedKeys, logger, mockPnToLIDFunc)
+			const totalMappings = 12_000
+			const pairs: LIDMapping[] = []
+			for (let i = 0; i < totalMappings; i++) {
+				pairs.push({
+					pn: `${10000000000 + i}@s.whatsapp.net`,
+					lid: `${20000000000 + i}@lid`
+				})
+			}
+
+			const added = await store.storeLIDPNMappings(pairs)
+			expect(added).toHaveLength(totalMappings)
+
+			// Recent entry served from RAM cache; evicted oldest entry seamlessly falls back to backing store
+			const recentLid = await store.getLIDForPN(`${10000000000 + totalMappings - 1}@s.whatsapp.net`)
+			expect(recentLid).toBe(`${20000000000 + totalMappings - 1}@lid`)
+
+			const oldestPn = await store.getPNForLID('20000000000@lid')
+			expect(oldestPn).toBe('10000000000:0@s.whatsapp.net')
+
+			store.close()
+		})
+	})
 })

@@ -26,6 +26,7 @@ import {
 	isJidBroadcast,
 	isJidStatusBroadcast,
 	isLidUser,
+	isPnUser,
 	jidDecode,
 	jidEncode,
 	jidNormalizedUser
@@ -35,7 +36,7 @@ import { buildEditAuthorCandidates, decryptMessageEdit } from './secret-edit'
 import { getKeyAuthor, toNumber } from './generics'
 import { downloadAndProcessHistorySyncNotification } from './history'
 import type { ILogger } from './logger'
-import { buildMergedTcTokenIndexWrite, resolveTcTokenJid } from './tc-token-utils'
+import { buildMergedTcTokenIndexWrite } from './tc-token-utils'
 
 type ProcessMessageContext = {
 	shouldProcessHistoryMsg: boolean
@@ -69,57 +70,180 @@ async function storeTcTokensFromHistorySync(
 	chats: Chat[],
 	signalRepository: SignalRepositoryWithLIDStore,
 	keyStore: SignalKeyStoreWithTransaction,
-	logger?: ILogger
+	logger?: ILogger,
+	lidPnMappings?: LIDMapping[]
 ) {
-	const getLIDForPN = signalRepository.lidMapping.getLIDForPN.bind(signalRepository.lidMapping)
+	try {
+		const pnToLid = new Map<string, string>()
+		const recordMapping = (pn: string | null | undefined, lid: string | null | undefined) => {
+			const pnNorm = jidNormalizedUser(pn ?? undefined)
+			const lidNorm = jidNormalizedUser(lid ?? undefined)
+			if ((isPnUser(pnNorm) || isHostedPnUser(pnNorm)) && (isLidUser(lidNorm) || isHostedLidUser(lidNorm))) {
+				pnToLid.set(pnNorm, lidNorm)
+			} else if ((isLidUser(pnNorm) || isHostedLidUser(pnNorm)) && (isPnUser(lidNorm) || isHostedPnUser(lidNorm))) {
+				pnToLid.set(lidNorm, pnNorm)
+			}
+		}
 
-	const candidates: { storageJid: string; token: Buffer; ts: number; senderTs?: number }[] = []
-	for (const chat of chats) {
-		const ts = chat.tcTokenTimestamp ? toNumber(chat.tcTokenTimestamp) : 0
-		if (chat.tcToken?.length && ts > 0) {
-			const jid = jidNormalizedUser(chat.id!)
-			const storageJid = await resolveTcTokenJid(jid, getLIDForPN)
-			candidates.push({
-				storageJid,
+		const lookupMappedLid = (pnJid: string): string | undefined =>
+			pnToLid.get(pnJid) ??
+			(isHostedPnUser(pnJid) ? pnToLid.get(`${jidDecode(pnJid)?.user}@s.whatsapp.net`) : undefined)
+
+		for (const mapping of lidPnMappings || []) {
+			recordMapping(mapping.pn, mapping.lid)
+		}
+
+		const pendingChats: {
+			jid: string
+			resolvedJid?: string
+			token: Buffer
+			ts: number
+			senderTs?: number
+		}[] = []
+		const unresolvedPns = new Set<string>()
+
+		for (const chat of chats) {
+			const ts = chat.tcTokenTimestamp ? toNumber(chat.tcTokenTimestamp) : 0
+			if (!chat.tcToken?.length || ts <= 0 || !chat.id) {
+				continue
+			}
+
+			const jid = jidNormalizedUser(chat.id)
+			if (!jid) {
+				continue
+			}
+
+			let resolvedJid: string | undefined
+			if (isLidUser(jid) || isHostedLidUser(jid)) {
+				resolvedJid = jid
+			} else if (isPnUser(jid) || isHostedPnUser(jid)) {
+				const inlineLid = [chat.lidJid, chat.accountLid]
+					.map(v => (v ? jidNormalizedUser(v) : ''))
+					.find(v => isLidUser(v) || isHostedLidUser(v))
+				if (inlineLid) {
+					pnToLid.set(jid, inlineLid)
+					unresolvedPns.delete(jid)
+					resolvedJid = inlineLid
+				} else {
+					const mapped = lookupMappedLid(jid)
+					if (mapped) {
+						resolvedJid = mapped
+					} else {
+						unresolvedPns.add(jid)
+					}
+				}
+			} else {
+				resolvedJid = jid
+			}
+
+			pendingChats.push({
+				jid,
+				resolvedJid,
 				token: Buffer.from(chat.tcToken),
 				ts,
 				senderTs: chat.tcTokenSenderTimestamp ? toNumber(chat.tcTokenSenderTimestamp) : undefined
 			})
 		}
-	}
 
-	if (!candidates.length) {
-		return
-	}
-
-	const jids = candidates.map(c => c.storageJid)
-	const existing = await keyStore.get('tctoken', jids)
-	const entries: Record<string, { token: Buffer; timestamp?: string; senderTimestamp?: number }> = {}
-
-	for (const c of candidates) {
-		const existingEntry = existing[c.storageJid]
-		const existingTs = existingEntry?.timestamp ? Number(existingEntry.timestamp) : 0
-		if (existingTs > 0 && existingTs >= c.ts) {
-			continue
+		if (!pendingChats.length) {
+			return
 		}
 
-		entries[c.storageJid] = {
-			...existingEntry,
-			token: c.token,
-			timestamp: String(c.ts),
-			...(c.senderTs !== undefined ? { senderTimestamp: c.senderTs } : {})
-		}
-	}
+		const failedPns = new Set<string>()
+		if (unresolvedPns.size > 0) {
+			const unresolvedList = [...unresolvedPns]
+			const lidMapping = signalRepository.lidMapping
+			if (typeof lidMapping?.getLIDsForPNs === 'function') {
+				try {
+					const mappings = await lidMapping.getLIDsForPNs(unresolvedList)
+					for (const mapping of mappings || []) {
+						recordMapping(mapping.pn, mapping.lid)
+					}
+				} catch (err) {
+					logger?.warn({ err, count: unresolvedList.length }, 'failed to resolve tctoken jids from history sync')
+					for (const pn of unresolvedList) {
+						failedPns.add(pn)
+					}
+				}
+			} else if (typeof lidMapping?.getLIDForPN === 'function') {
+				for (let i = 0; i < unresolvedList.length; i++) {
+					const pn = unresolvedList[i]!
+					try {
+						const lid = await lidMapping.getLIDForPN(pn)
+						if (lid) {
+							recordMapping(pn, lid)
+						}
+					} catch (err) {
+						logger?.warn(
+							{ err, chatId: pn, skippedRemaining: unresolvedList.length - i },
+							'failed to resolve tctoken jid from history sync'
+						)
+						for (let j = i; j < unresolvedList.length; j++) {
+							failedPns.add(unresolvedList[j]!)
+						}
 
-	if (Object.keys(entries).length) {
-		logger?.debug({ count: Object.keys(entries).length }, 'storing tctokens from history sync')
-		try {
+						break
+					}
+				}
+			}
+		}
+
+		const candidates: { storageJid: string; token: Buffer; ts: number; senderTs?: number }[] = []
+		for (const item of pendingChats) {
+			if (item.resolvedJid) {
+				candidates.push({
+					storageJid: item.resolvedJid,
+					token: item.token,
+					ts: item.ts,
+					senderTs: item.senderTs
+				})
+				continue
+			}
+
+			if (failedPns.has(item.jid)) {
+				continue
+			}
+
+			const mapped = lookupMappedLid(item.jid)
+			candidates.push({
+				storageJid: mapped ?? item.jid,
+				token: item.token,
+				ts: item.ts,
+				senderTs: item.senderTs
+			})
+		}
+
+		if (!candidates.length) {
+			return
+		}
+
+		const jids = candidates.map(c => c.storageJid)
+		const existing = await keyStore.get('tctoken', jids)
+		const entries: Record<string, { token: Buffer; timestamp?: string; senderTimestamp?: number }> = {}
+
+		for (const c of candidates) {
+			const existingEntry = entries[c.storageJid] ?? existing[c.storageJid]
+			const existingTs = existingEntry?.timestamp ? Number(existingEntry.timestamp) : 0
+			if (existingTs > 0 && existingTs >= c.ts) {
+				continue
+			}
+
+			entries[c.storageJid] = {
+				...existingEntry,
+				token: c.token,
+				timestamp: String(c.ts),
+				...(c.senderTs !== undefined ? { senderTimestamp: c.senderTs } : {})
+			}
+		}
+
+		if (Object.keys(entries).length) {
+			logger?.debug({ count: Object.keys(entries).length }, 'storing tctokens from history sync')
 			// Include updated __index so cross-session pruning picks these JIDs up.
 			const indexWrite = await buildMergedTcTokenIndexWrite(keyStore, Object.keys(entries))
 			await keyStore.set({ tctoken: { ...entries, ...indexWrite } })
-		} catch (err) {
-			logger?.warn({ err }, 'failed to store tctokens from history sync')
 		}
+	} catch (err) {
+		logger?.warn({ err }, 'failed to store tctokens from history sync')
 	}
 }
 
@@ -403,16 +527,6 @@ const processMessage = async (
 				)
 
 				if (process) {
-					// TODO: investigate
-					if (histNotification.syncType !== proto.HistorySync.HistorySyncType.ON_DEMAND) {
-						ev.emit('creds.update', {
-							processedHistoryMessages: [
-								...(creds.processedHistoryMessages || []),
-								{ key: message.key, messageTimestamp: message.messageTimestamp }
-							]
-						})
-					}
-
 					const data = await downloadAndProcessHistorySyncNotification(histNotification, options, logger, getMediaHost?.())
 
 					if (data.lidPnMappings?.length) {
@@ -422,7 +536,7 @@ const processMessage = async (
 							.catch(err => logger?.warn({ err }, 'failed to store LID-PN mappings from history sync'))
 					}
 
-					await storeTcTokensFromHistorySync(data.chats, signalRepository, keyStore, logger)
+					await storeTcTokensFromHistorySync(data.chats, signalRepository, keyStore, logger, data.lidPnMappings)
 
 					ev.emit('messaging-history.set', {
 						...data,
@@ -430,6 +544,15 @@ const processMessage = async (
 						chunkOrder: histNotification.chunkOrder,
 						peerDataRequestSessionId: histNotification.peerDataRequestSessionId
 					})
+
+					if (histNotification.syncType !== proto.HistorySync.HistorySyncType.ON_DEMAND) {
+						ev.emit('creds.update', {
+							processedHistoryMessages: [
+								...(creds.processedHistoryMessages || []),
+								{ key: message.key, messageTimestamp: message.messageTimestamp }
+							]
+						})
+					}
 				}
 
 				break

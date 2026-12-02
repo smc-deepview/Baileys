@@ -1,4 +1,3 @@
-import NodeCache from '@cacheable/node-cache'
 import { Boom } from '@hapi/boom'
 import { AsyncLocalStorage } from 'async_hooks'
 import { Mutex } from 'async-mutex'
@@ -18,6 +17,7 @@ import { Curve, signedKeyPair } from './crypto'
 import { delay, generateRegistrationId } from './generics'
 import type { ILogger } from './logger'
 import { PreKeyManager } from './pre-key-manager'
+import { SimpleTTLLRUCache } from './ttl-lru-cache'
 
 /**
  * Transaction context stored in AsyncLocalStorage
@@ -41,11 +41,9 @@ export function makeCacheableSignalKeyStore(
 ): SignalKeyStore {
 	const cache =
 		_cache ||
-		new NodeCache<SignalDataTypeMap[keyof SignalDataTypeMap]>({
-			stdTTL: DEFAULT_CACHE_TTLS.SIGNAL_STORE, // 5 minutes
-			useClones: false,
-			deleteOnExpire: true,
-			maxKeys: 3000 // Limit signal store entries per user to reduce memory footprint
+		new SimpleTTLLRUCache<SignalDataTypeMap[keyof SignalDataTypeMap]>({
+			max: 6000,
+			ttlMs: DEFAULT_CACHE_TTLS.SIGNAL_STORE * 1000 // 5 minutes
 		})
 
 	// Mutex for protecting cache operations
@@ -59,6 +57,22 @@ export function makeCacheableSignalKeyStore(
 		async get(type, ids) {
 			return cacheMutex.runExclusive(async () => {
 				const data: { [_: string]: SignalDataTypeMap[typeof type] } = {}
+
+				if (type === 'lid-mapping') {
+					if (ids.length) {
+						logger?.trace({ items: ids.length }, 'loading lid-mapping directly from store')
+						const fetched = await store.get(type, ids)
+						for (const id of ids) {
+							const item = fetched[id]
+							if (item) {
+								data[id] = item
+							}
+						}
+					}
+
+					return data
+				}
+
 				const idsToFetch: string[] = []
 
 				for (const id of ids) {
@@ -73,12 +87,15 @@ export function makeCacheableSignalKeyStore(
 				if (idsToFetch.length) {
 					logger?.trace({ items: idsToFetch.length }, 'loading from store')
 					const fetched = await store.get(type, idsToFetch)
+					const skipCachePopulate = type === 'pre-key' && ids.length > 1
 					for (const id of idsToFetch) {
 						const item = fetched[id]
 						if (item) {
 							data[id] = item
-							// eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion
-							await cache.set(getUniqueId(type, id), item as SignalDataTypeMap[keyof SignalDataTypeMap])
+							if (!skipCachePopulate) {
+								// eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion
+								await cache.set(getUniqueId(type, id), item as SignalDataTypeMap[keyof SignalDataTypeMap])
+							}
 						}
 					}
 				}
@@ -88,16 +105,35 @@ export function makeCacheableSignalKeyStore(
 		},
 		async set(data) {
 			return cacheMutex.runExclusive(async () => {
+				await store.set(data)
+
 				let keys = 0
 				for (const type in data) {
-					for (const id in data[type as keyof SignalDataTypeMap]) {
-						await cache.set(getUniqueId(type, id), data[type as keyof SignalDataTypeMap]![id]!)
-						keys += 1
+					if (type === 'lid-mapping') {
+						continue
+					}
+
+					const typeData = data[type as keyof SignalDataTypeMap]
+					if (!typeData) {
+						continue
+					}
+
+					const isBulkPreKey = type === 'pre-key' && Object.keys(typeData).length > 1
+					for (const id in typeData) {
+						const uniqueId = getUniqueId(type, id)
+						const value = typeData[id]
+						if (value === null || value === undefined) {
+							await cache.del(uniqueId)
+						} else if (isBulkPreKey) {
+							await cache.del(uniqueId)
+						} else {
+							await cache.set(uniqueId, value)
+							keys += 1
+						}
 					}
 				}
 
 				logger?.trace({ keys }, 'updated cache')
-				await store.set(data)
 			})
 		},
 		async clear() {
@@ -334,7 +370,7 @@ export const addTransactionCapability = (
 
 						return result
 					} catch (error) {
-						logger.error({ error }, 'transaction failed, rolling back')
+						logger.error({ err: error }, 'transaction failed, rolling back')
 						throw error
 					}
 				})
