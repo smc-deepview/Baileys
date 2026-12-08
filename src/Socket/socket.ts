@@ -57,6 +57,7 @@ import {
 	encodeBinaryNode,
 	getAllBinaryNodeChildren,
 	getBinaryNodeChild,
+	getBinaryNodeChildBuffer,
 	getBinaryNodeChildren,
 	isLidUser,
 	jidDecode,
@@ -476,6 +477,14 @@ export const makeSocket = (config: SocketConfig) => {
 	let keepAliveReq: NodeJS.Timeout
 	let qrTimer: NodeJS.Timeout
 	let closed = false
+	let activePairingRef: Buffer | undefined
+	let pairingAttemptGeneration = 0
+
+	const getActivePairingRef = () => activePairingRef
+	const clearActivePairingRef = () => {
+		activePairingRef = undefined
+	}
+	const getPairingAttemptGeneration = () => pairingAttemptGeneration
 
 	const socketEndHandlers: Array<(error: Error | undefined) => void | Promise<void>> = []
 
@@ -533,7 +542,7 @@ export const makeSocket = (config: SocketConfig) => {
 		const keyEnc = noise.processHandshake(handshake, creds.noiseKey)
 
 		let node: proto.IClientPayload
-		if (!creds.me) {
+		if (!creds.me || !creds.account) {
 			node = generateRegistrationNode(creds, config)
 			logger.info({ node }, 'not logged in, attempting registration...')
 		} else {
@@ -551,7 +560,9 @@ export const makeSocket = (config: SocketConfig) => {
 			}).finish()
 		)
 		await noise.finishInit()
-		startKeepAliveRequest()
+		if (!closed) {
+			startKeepAliveRequest()
+		}
 	}
 
 	const getAvailablePreKeysOnServer = async () => {
@@ -721,6 +732,7 @@ export const makeSocket = (config: SocketConfig) => {
 		clearInterval(keepAliveReq)
 		clearTimeout(qrTimer)
 		refreshPairingQR = undefined
+		activePairingRef = undefined
 
 		ws.removeAllListeners('close')
 		ws.removeAllListeners('open')
@@ -847,7 +859,11 @@ export const makeSocket = (config: SocketConfig) => {
 		void end(new Boom(msg || 'Intentional Logout', { statusCode: DisconnectReason.loggedOut }))
 	}
 
-	const requestPairingCode = async (phoneNumber: string, customPairingCode?: string): Promise<string> => {
+	const requestPairingCode = async (
+		phoneNumber: string,
+		customPairingCode?: string,
+		shouldShowPushNotification = true
+	): Promise<string> => {
 		const pairingCode = customPairingCode ?? bytesToCrockford(randomBytes(5))
 
 		if (customPairingCode && customPairingCode?.length !== 8) {
@@ -870,7 +886,7 @@ export const makeSocket = (config: SocketConfig) => {
 						jid,
 						stage: 'companion_hello',
 
-						should_show_push_notification: 'true'
+						should_show_push_notification: shouldShowPushNotification ? 'true' : 'false'
 					},
 					content: [
 						{
@@ -896,7 +912,7 @@ export const makeSocket = (config: SocketConfig) => {
 						{
 							tag: 'link_code_pairing_nonce',
 							attrs: {},
-							content: '0'
+							content: Buffer.alloc(1)
 						}
 					]
 				}
@@ -909,6 +925,11 @@ export const makeSocket = (config: SocketConfig) => {
 				statusCode: DisconnectReason.timedOut
 			})
 		}
+
+		const regNode = getBinaryNodeChild(res, 'link_code_companion_reg')
+		const pairingRef = getBinaryNodeChildBuffer(regNode, 'link_code_pairing_ref')
+		activePairingRef = pairingRef && pairingRef.byteLength > 0 ? Buffer.from(pairingRef) : undefined
+		pairingAttemptGeneration += 1
 
 		authState.creds.pairingCode = pairingCode
 		authState.creds.me = {
@@ -1051,6 +1072,7 @@ export const makeSocket = (config: SocketConfig) => {
 		try {
 			clearTimeout(qrTimer)
 			refreshPairingQR = undefined
+			activePairingRef = undefined
 			updateServerTimeOffset(stanza)
 			const { reply, creds: updatedCreds } = configureSuccessfulPairing(stanza, creds)
 
@@ -1335,6 +1357,9 @@ export const makeSocket = (config: SocketConfig) => {
 		refreshMediaConn,
 		getMediaHost,
 		requestPairingCode,
+		getActivePairingRef,
+		clearActivePairingRef,
+		getPairingAttemptGeneration,
 		updateServerTimeOffset,
 		sendUnifiedSession,
 		wamBuffer: publicWAMBuffer,

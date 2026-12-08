@@ -21,7 +21,7 @@ import type {
 	WAMessageKey,
 	WAPatchName
 } from '../Types'
-import { ReachoutTimelockEnforcementType, WAMessageStatus, WAMessageStubType } from '../Types'
+import { DisconnectReason, ReachoutTimelockEnforcementType, WAMessageStatus, WAMessageStubType } from '../Types'
 import {
 	ACCOUNT_RESTRICTED_TEXT,
 	aesDecryptCTR,
@@ -127,7 +127,6 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		query,
 		upsertMessage,
 		resyncAppState,
-		onUnexpectedError,
 		assertSessions,
 		sendNode,
 		relayMessage,
@@ -140,6 +139,14 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		fetchAccountReachoutTimelock,
 		placeholderResendCache
 	} = sock
+
+	const reportUnexpectedError = (err: Error | Boom, msg: string) => {
+		if (typeof sock.onUnexpectedError === 'function') {
+			sock.onUnexpectedError(err, msg)
+		} else {
+			logger.error({ err }, `unexpected error in '${msg}'`)
+		}
+	}
 
 	const getLIDForPN = signalRepository.lidMapping.getLIDForPN.bind(signalRepository.lidMapping)
 
@@ -166,6 +173,8 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 	})
 
 	let sendActiveReceipts = false
+	let companionFinishSent = false
+	let lastPairingAttemptGeneration: number | undefined
 
 	const fetchMessageHistory = async (
 		count: number,
@@ -1142,19 +1151,64 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				}
 
 				break
-			case 'link_code_companion_reg':
+			case 'link_code_companion_reg': {
 				const linkCodeCompanionReg = getBinaryNodeChild(node, 'link_code_companion_reg')
-				const ref = toRequiredBuffer(getBinaryNodeChildBuffer(linkCodeCompanionReg, 'link_code_pairing_ref'))
+				const stage = linkCodeCompanionReg?.attrs?.stage
+				if (stage !== 'primary_hello') {
+					logger.debug({ id: node.attrs.id, stage }, 'ignoring non-primary_hello link_code_companion_reg notification')
+					break
+				}
+
+				const currentPairingGen = (
+					sock as { getPairingAttemptGeneration?: () => number }
+				).getPairingAttemptGeneration?.()
+				if (currentPairingGen !== undefined && currentPairingGen !== lastPairingAttemptGeneration) {
+					companionFinishSent = false
+					lastPairingAttemptGeneration = currentPairingGen
+				}
+
+				if (companionFinishSent) {
+					logger.warn({ id: node.attrs.id }, 'duplicate primary_hello ignored; companion_finish already sent')
+					break
+				}
+
+				const rawRef = getBinaryNodeChildBuffer(linkCodeCompanionReg, 'link_code_pairing_ref')
+				const activeRef = (sock as { getActivePairingRef?: () => Buffer | undefined }).getActivePairingRef?.()
+				if (activeRef) {
+					const refBuf = rawRef ? (rawRef instanceof Buffer ? rawRef : Buffer.from(rawRef)) : undefined
+					if (!refBuf || refBuf.byteLength === 0 || Buffer.compare(refBuf, activeRef) !== 0) {
+						logger.warn({ id: node.attrs.id }, 'stale/mismatched link_code_pairing_ref')
+						break
+					}
+				}
+
+				const ref = toRequiredBuffer(rawRef, undefined, 'link_code_pairing_ref')
+				const pairingCode = authState.creds.pairingCode
+				if (typeof pairingCode !== 'string' || pairingCode.length === 0) {
+					throw new Boom('Missing active pairingCode for link_code_companion_reg', { statusCode: 400 })
+				}
+				if (!authState.creds.me?.id) {
+					throw new Boom('Missing creds.me.id for link_code_companion_reg', { statusCode: 400 })
+				}
+
 				const primaryIdentityPublicKey = toRequiredBuffer(
-					getBinaryNodeChildBuffer(linkCodeCompanionReg, 'primary_identity_pub')
+					getBinaryNodeChildBuffer(linkCodeCompanionReg, 'primary_identity_pub'),
+					32,
+					'primary_identity_pub'
 				)
 				const primaryEphemeralPublicKeyWrapped = toRequiredBuffer(
-					getBinaryNodeChildBuffer(linkCodeCompanionReg, 'link_code_pairing_wrapped_primary_ephemeral_pub')
+					getBinaryNodeChildBuffer(linkCodeCompanionReg, 'link_code_pairing_wrapped_primary_ephemeral_pub'),
+					80,
+					'link_code_pairing_wrapped_primary_ephemeral_pub'
 				)
-				const codePairingPublicKey = await decipherLinkPublicKey(primaryEphemeralPublicKeyWrapped)
-				const companionSharedKey = Curve.sharedKey(
-					authState.creds.pairingEphemeralKeyPair.private,
-					codePairingPublicKey
+				const codePairingPublicKey = await decipherLinkPublicKey(primaryEphemeralPublicKeyWrapped, pairingCode)
+				const companionSharedKey = assertValidSharedSecret(
+					Curve.sharedKey(authState.creds.pairingEphemeralKeyPair.private, codePairingPublicKey),
+					'companionSharedKey'
+				)
+				const identitySharedKey = assertValidSharedSecret(
+					Curve.sharedKey(authState.creds.signedIdentityKey.private, primaryIdentityPublicKey),
+					'identitySharedKey'
 				)
 				const random = randomBytes(32)
 				const linkCodeSalt = randomBytes(32)
@@ -1170,47 +1224,60 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				const encryptIv = randomBytes(12)
 				const encrypted = aesEncryptGCM(encryptPayload, linkCodePairingExpanded, encryptIv, Buffer.alloc(0))
 				const encryptedPayload = Buffer.concat([linkCodeSalt, encryptIv, encrypted])
-				const identitySharedKey = Curve.sharedKey(authState.creds.signedIdentityKey.private, primaryIdentityPublicKey)
 				const identityPayload = Buffer.concat([companionSharedKey, identitySharedKey, random])
+				const prevAdvSecretKey = authState.creds.advSecretKey
 				authState.creds.advSecretKey = Buffer.from(hkdf(identityPayload, 32, { info: 'adv_secret' })).toString('base64')
-				await query({
-					tag: 'iq',
-					attrs: {
-						to: S_WHATSAPP_NET,
-						type: 'set',
-						id: sock.generateMessageTag(),
-						xmlns: 'md'
-					},
-					content: [
+				companionFinishSent = true
+				try {
+					const finishRes = await query(
 						{
-							tag: 'link_code_companion_reg',
+							tag: 'iq',
 							attrs: {
-								jid: authState.creds.me!.id,
-								stage: 'companion_finish'
+								to: S_WHATSAPP_NET,
+								type: 'set',
+								id: sock.generateMessageTag(),
+								xmlns: 'md'
 							},
 							content: [
 								{
-									tag: 'link_code_pairing_wrapped_key_bundle',
-									attrs: {},
-									content: encryptedPayload
-								},
-								{
-									tag: 'companion_identity_public',
-									attrs: {},
-									content: authState.creds.signedIdentityKey.public
-								},
-								{
-									tag: 'link_code_pairing_ref',
-									attrs: {},
-									content: ref
+									tag: 'link_code_companion_reg',
+									attrs: {
+										jid: authState.creds.me.id,
+										stage: 'companion_finish'
+									},
+									content: [
+										{
+											tag: 'link_code_pairing_wrapped_key_bundle',
+											attrs: {},
+											content: encryptedPayload
+										},
+										{
+											tag: 'companion_identity_public',
+											attrs: {},
+											content: authState.creds.signedIdentityKey.public
+										},
+										{
+											tag: 'link_code_pairing_ref',
+											attrs: {},
+											content: ref
+										}
+									]
 								}
 							]
-						}
-					]
-				})
+						},
+						15_000
+					)
+					if (!finishRes) {
+						throw new Boom('companion_finish IQ timed out', { statusCode: DisconnectReason.timedOut })
+					}
+				} catch (err) {
+					authState.creds.advSecretKey = prevAdvSecretKey
+					throw err
+				}
 				authState.creds.registered = true
 				ev.emit('creds.update', authState.creds)
 				break
+			}
 			case 'privacy_token':
 				await handlePrivacyTokenNotification(node)
 				break
@@ -1297,21 +1364,45 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		})
 	}
 
-	async function decipherLinkPublicKey(data: Uint8Array | Buffer) {
-		const buffer = toRequiredBuffer(data)
+	async function decipherLinkPublicKey(data: Uint8Array | Buffer, pairingCode = authState.creds.pairingCode) {
+		if (typeof pairingCode !== 'string' || pairingCode.length === 0) {
+			throw new Boom('Missing active pairingCode for link_code_companion_reg', { statusCode: 400 })
+		}
+
+		const buffer = toRequiredBuffer(data, 80, 'link_code_pairing_wrapped_primary_ephemeral_pub')
 		const salt = buffer.slice(0, 32)
-		const secretKey = await derivePairingCodeKey(authState.creds.pairingCode!, salt)
+		const secretKey = await derivePairingCodeKey(pairingCode, salt)
 		const iv = buffer.slice(32, 48)
 		const payload = buffer.slice(48, 80)
 		return aesDecryptCTR(payload, secretKey, iv)
 	}
 
-	function toRequiredBuffer(data: Uint8Array | Buffer | undefined) {
+	function toRequiredBuffer(data: Uint8Array | Buffer | undefined, expectedLength?: number, label = 'buffer') {
 		if (data === undefined) {
-			throw new Boom('Invalid buffer', { statusCode: 400 })
+			throw new Boom(`Invalid buffer: missing ${label}`, { statusCode: 400 })
 		}
 
-		return data instanceof Buffer ? data : Buffer.from(data)
+		const buf = data instanceof Buffer ? data : Buffer.from(data)
+		if (buf.byteLength === 0) {
+			throw new Boom(`Invalid buffer: empty ${label}`, { statusCode: 400 })
+		}
+
+		if (expectedLength !== undefined && buf.byteLength !== expectedLength) {
+			throw new Boom(`Invalid ${label} length: expected ${expectedLength} bytes, got ${buf.byteLength}`, {
+				statusCode: 400
+			})
+		}
+
+		return buf
+	}
+
+	function assertValidSharedSecret(secret: Uint8Array | Buffer, label: string) {
+		const buf = secret instanceof Buffer ? secret : Buffer.from(secret)
+		if (buf.byteLength !== 32 || buf.every(b => b === 0)) {
+			throw new Boom(`Invalid Curve25519 shared secret (${label})`, { statusCode: 400 })
+		}
+
+		return buf
 	}
 
 	const willSendMessageAgain = async (id: string, participant: string) => {
@@ -2123,7 +2214,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		ev.flush()
 
 		function execTask() {
-			return exec(node, false).catch(err => onUnexpectedError(err, identifier))
+			return exec(node, false).catch(err => reportUnexpectedError(err, identifier))
 		}
 	}
 
@@ -2136,7 +2227,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		]),
 		{
 			isWsOpen: () => ws.isOpen,
-			onUnexpectedError,
+			onUnexpectedError: reportUnexpectedError,
 			yieldToEventLoop: () => new Promise(resolve => setImmediate(resolve))
 		}
 	)
@@ -2194,7 +2285,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		await processNode('notification', node, 'handling notification', handleNotification)
 	})
 	ws.on('CB:ack,class:message', (node: BinaryNode) => {
-		handleBadAck(node).catch(error => onUnexpectedError(error, 'handling bad ack'))
+		handleBadAck(node).catch(error => reportUnexpectedError(error, 'handling bad ack'))
 	})
 
 	ev.on('call', async ([call]) => {
@@ -2344,13 +2435,12 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		}
 	}
 
-	return {
-		...sock,
+	return Object.assign(sock, {
 		sendMessageAck,
 		sendRetryRequest,
 		rejectCall,
 		fetchMessageHistory,
 		requestPlaceholderResend,
 		messageRetryManager
-	}
+	})
 }

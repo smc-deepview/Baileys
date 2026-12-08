@@ -408,8 +408,7 @@ export const makeBusinessSocket = (config: SocketConfig) => {
 		}
 	}
 
-	return {
-		...sock,
+	return Object.assign(sock, {
 		logger: config.logger,
 		getOrderDetails,
 		getCatalog,
@@ -420,5 +419,5 @@ export const makeBusinessSocket = (config: SocketConfig) => {
 		updateBussinesProfile,
 		updateCoverPhoto,
 		removeCoverPhoto
-	}
+	})
 }

@@ -109,8 +109,7 @@ export const makeCommunitiesSocket = (config: SocketConfig) => {
 		await sock.cleanDirtyBits('groups')
 	})
 
-	return {
-		...sock,
+	return Object.assign(sock, {
 		communityMetadata,
 		communityCreate: async (subject: string, body: string) => {
 			const descriptionId = generateMessageID().substring(0, 12)
@@ -428,7 +427,7 @@ export const makeCommunitiesSocket = (config: SocketConfig) => {
 			])
 		},
 		communityFetchAllParticipating
-	}
+	})
 }
 
 export const extractCommunityMetadata = (result: BinaryNode) => {
