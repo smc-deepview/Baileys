@@ -1,7 +1,8 @@
 import { jest } from '@jest/globals'
-import { DEFAULT_CONNECTION_CONFIG, MIN_PREKEY_COUNT } from '../../Defaults'
-import { type AuthenticationState, type WAMessage, WAMessageStubType } from '../../Types'
+import { DEFAULT_CACHE_TTLS, DEFAULT_CONNECTION_CONFIG, MIN_PREKEY_COUNT } from '../../Defaults'
+import { type AuthenticationState, type WACallEvent, type WAMessage, WAMessageStubType } from '../../Types'
 import type { ILogger } from '../../Utils/logger'
+import { SimpleTTLLRUCache } from '../../Utils/ttl-lru-cache'
 import { type BinaryNode, S_WHATSAPP_NET } from '../../WABinary'
 
 const sendNode = jest.fn(async (_node: BinaryNode) => undefined)
@@ -10,6 +11,7 @@ const assertSessions = jest.fn(async () => true)
 const onUnexpectedError = jest.fn()
 const validateSession = jest.fn(async () => ({ exists: false }))
 const upsertMessage = jest.fn(async (_msg: WAMessage, _type: 'notify' | 'append') => undefined)
+const evEmit = jest.fn()
 const authState = {
 	creds: { me: { id: 'me@s.whatsapp.net', lid: 'me@lid' } },
 	keys: {
@@ -38,6 +40,7 @@ jest.unstable_mockModule('../../Socket/messages-send', () => ({
 		},
 		ev: {
 			on: jest.fn(),
+			emit: evEmit,
 			buffer: jest.fn(),
 			flush: jest.fn()
 		},
@@ -519,4 +522,184 @@ describe('handleGroupNotification (<modify> GROUP_PARTICIPANT_CHANGE_NUMBER)', (
 			}
 		})
 	})
+})
+
+describe('handleCall (callOfferCache retention across accept & terminal cleanup)', () => {
+	beforeEach(() => {
+		sendNode.mockClear()
+		onUnexpectedError.mockClear()
+		evEmit.mockClear()
+		mockWsOn.mockClear()
+	})
+
+	const setup = () => {
+		const logger = makeLogger()
+		const callOfferCache = new SimpleTTLLRUCache<WACallEvent>({
+			max: 1000,
+			ttlMs: DEFAULT_CACHE_TTLS.CALL_OFFER * 1000
+		})
+		makeMessagesRecvSocket({
+			...DEFAULT_CONNECTION_CONFIG,
+			logger,
+			callOfferCache,
+			auth: authState as unknown as AuthenticationState
+		})
+		const onCall = mockWsOn.mock.calls.find(c => c[0] === 'CB:call')![1] as (node: BinaryNode) => Promise<void>
+		return { onCall, callOfferCache }
+	}
+
+	it('configures DEFAULT_CACHE_TTLS.CALL_OFFER to 60 minutes (3600s) for >5m accepted calls', () => {
+		expect(DEFAULT_CACHE_TTLS.CALL_OFFER).toBe(60 * 60)
+	})
+
+	it('preserves callerPn, isVideo, isGroup, groupJid, and reason across offer -> accept -> terminate and deletes only on terminate', async () => {
+		const { onCall, callOfferCache } = setup()
+		const callId = 'CALL_OFFER_ACCEPT_TERM_1'
+
+		await onCall({
+			tag: 'call',
+			attrs: {
+				id: 'stanza-1',
+				from: '123456789012345@lid',
+				t: '1700001000'
+			},
+			content: [
+				{
+					tag: 'offer',
+					attrs: {
+						'call-id': callId,
+						'call-creator': '123456789012345@lid',
+						caller_pn: '447700900123@s.whatsapp.net',
+						type: 'group',
+						'group-jid': '120363012345678901@g.us'
+					},
+					content: [{ tag: 'video', attrs: {} }]
+				}
+			]
+		})
+
+		expect(await callOfferCache.get(callId)).toBeDefined()
+
+		// Primary handset accepts: entry MUST remain in callOfferCache!
+		await onCall({
+			tag: 'call',
+			attrs: {
+				id: 'stanza-2',
+				from: 'me@lid',
+				t: '1700001025'
+			},
+			content: [
+				{
+					tag: 'accept',
+					attrs: {
+						'call-id': callId,
+						'call-creator': '123456789012345@lid'
+					}
+				}
+			]
+		})
+
+		expect(await callOfferCache.get(callId)).toBeDefined()
+
+		// Terminate arrives without caller_pn / video / group-jid attrs and with reason
+		await onCall({
+			tag: 'call',
+			attrs: {
+				id: 'stanza-3',
+				from: '123456789012345@lid',
+				t: '1700001792'
+			},
+			content: [
+				{
+					tag: 'terminate',
+					attrs: {
+						'call-id': callId,
+						'call-creator': '123456789012345@lid',
+						reason: 'accepted_elsewhere'
+					}
+				}
+			]
+		})
+
+		expect(await callOfferCache.get(callId)).toBeUndefined()
+
+		const emittedCallBatches = evEmit.mock.calls.filter(c => c[0] === 'call').map(c => (c[1] as WACallEvent[])[0]!)
+		expect(emittedCallBatches).toHaveLength(3)
+
+		expect(emittedCallBatches[1]).toEqual(
+			expect.objectContaining({
+				id: callId,
+				status: 'accept',
+				callerPn: '447700900123@s.whatsapp.net',
+				isVideo: true,
+				isGroup: true,
+				groupJid: '120363012345678901@g.us'
+			})
+		)
+
+		expect(emittedCallBatches[2]).toEqual(
+			expect.objectContaining({
+				id: callId,
+				status: 'terminate',
+				callerPn: '447700900123@s.whatsapp.net',
+				isVideo: true,
+				isGroup: true,
+				groupJid: '120363012345678901@g.us',
+				reason: 'accepted_elsewhere'
+			})
+		)
+	})
+
+	it.each(['reject', 'timeout', 'terminate'] as const)(
+		'deletes callOfferCache entry on terminal status %s',
+		async terminalStatus => {
+			const { onCall, callOfferCache } = setup()
+			const callId = `CALL_TERM_${terminalStatus.toUpperCase()}`
+
+			await onCall({
+				tag: 'call',
+				attrs: {
+					id: 'offer-stanza',
+					from: '123456789012345@lid',
+					t: '1700002000'
+				},
+				content: [
+					{
+						tag: 'offer',
+						attrs: {
+							'call-id': callId,
+							'call-creator': '123456789012345@lid',
+							caller_pn: '447700900123@s.whatsapp.net'
+						}
+					}
+				]
+			})
+
+			expect(await callOfferCache.get(callId)).toBeDefined()
+
+			const terminalTag = terminalStatus === 'timeout' ? 'reject' : terminalStatus
+			const terminalAttrs: BinaryNode['attrs'] = {
+				'call-id': callId,
+				'call-creator': '123456789012345@lid',
+				...(terminalStatus === 'timeout' ? { reason: 'timeout' } : {})
+			}
+
+			await onCall({
+				tag: 'call',
+				attrs: {
+					id: 'term-stanza',
+					from: '123456789012345@lid',
+					t: '1700002010'
+				},
+				content: [
+					{
+						tag: terminalTag,
+						attrs: terminalAttrs
+					}
+				]
+			})
+
+			expect(await callOfferCache.get(callId)).toBeUndefined()
+		}
+	)
 })

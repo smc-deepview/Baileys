@@ -150,6 +150,82 @@ const parseStubParticipants = (params: unknown[] | null | undefined): GroupParti
 	return result
 }
 
+export type StubJoinRequestParticipant = {
+	lid: string
+	pn?: string
+}
+
+export const parseStubJoinRequestParticipant = (raw: unknown): StubJoinRequestParticipant | undefined => {
+	if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+		const obj = raw as Record<string, unknown>
+		const rawLid = typeof obj.lid === 'string' && obj.lid.trim() ? obj.lid.trim() : undefined
+		const rawPn =
+			typeof obj.pn === 'string' && obj.pn.trim()
+				? obj.pn.trim()
+				: typeof obj.phoneNumber === 'string' && obj.phoneNumber.trim()
+					? obj.phoneNumber.trim()
+					: undefined
+		const rawId = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : undefined
+
+		const lid = rawLid || (rawId && (isLidUser(rawId) || isHostedLidUser(rawId)) ? rawId : undefined)
+		const pn = rawPn || (rawId && (isPnUser(rawId) || isHostedPnUser(rawId)) ? rawId : undefined)
+		const primary = lid || pn
+		if (!primary) {
+			return undefined
+		}
+
+		return pn ? { lid: primary, pn } : { lid: primary }
+	}
+
+	if (typeof raw !== 'string') {
+		return undefined
+	}
+
+	const trimmed = raw.trim()
+	if (!trimmed) {
+		return undefined
+	}
+
+	if (trimmed.startsWith('{')) {
+		try {
+			const parsed = JSON.parse(trimmed)
+			return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+				? parseStubJoinRequestParticipant(parsed)
+				: undefined
+		} catch {
+			return undefined
+		}
+	}
+
+	if (trimmed.startsWith('"')) {
+		try {
+			const parsed = JSON.parse(trimmed)
+			return typeof parsed === 'string' ? parseStubJoinRequestParticipant(parsed) : undefined
+		} catch {
+			return undefined
+		}
+	}
+
+	if (/\s/.test(trimmed)) {
+		return undefined
+	}
+
+	const decoded = jidDecode(trimmed)
+	if (!decoded?.user || !decoded.server || decoded.server.includes('@')) {
+		return undefined
+	}
+
+	if (isLidUser(trimmed) || isHostedLidUser(trimmed)) {
+		return { lid: trimmed }
+	}
+
+	if (isPnUser(trimmed) || isHostedPnUser(trimmed)) {
+		return { lid: trimmed, pn: trimmed }
+	}
+
+	return undefined
+}
+
 async function storeTcTokensFromHistorySync(
 	chats: Chat[],
 	signalRepository: SignalRepositoryWithLIDStore,
@@ -934,7 +1010,11 @@ const processMessage = async (
 			])
 		}
 
-		const emitGroupRequestJoin = (participant: LIDMapping, action: RequestJoinAction, method: RequestJoinMethod) => {
+		const emitGroupRequestJoin = (
+			participant: StubJoinRequestParticipant,
+			action: RequestJoinAction,
+			method: RequestJoinMethod
+		) => {
 			ev.emit('group.join-request', {
 				id: jid,
 				author: message.key.participant!,
@@ -1012,12 +1092,16 @@ const processMessage = async (
 				const approvalMode = message.messageStubParameters?.[0]
 				emitGroupUpdate({ joinApprovalMode: approvalMode === 'on' })
 				break
-			case WAMessageStubType.GROUP_MEMBERSHIP_JOIN_APPROVAL_REQUEST_NON_ADMIN_ADD: // TODO: Add other events
-				const participant = JSON.parse(message.messageStubParameters?.[0]) as LIDMapping
-				const action = message.messageStubParameters?.[1] as RequestJoinAction
-				const method = message.messageStubParameters?.[2] as RequestJoinMethod
-				emitGroupRequestJoin(participant, action, method)
+			case WAMessageStubType.GROUP_MEMBERSHIP_JOIN_APPROVAL_REQUEST_NON_ADMIN_ADD: { // TODO: Add other events
+				const participant = parseStubJoinRequestParticipant(message.messageStubParameters?.[0])
+				if (participant) {
+					const action = message.messageStubParameters?.[1] as RequestJoinAction
+					const method = message.messageStubParameters?.[2] as RequestJoinMethod
+					emitGroupRequestJoin(participant, action, method)
+				}
+
 				break
+			}
 		}
 	} /*  else if(content?.pollUpdateMessage) {
 		const creationMsgKey = content.pollUpdateMessage.pollCreationMessageKey!

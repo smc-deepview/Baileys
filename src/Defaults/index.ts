@@ -54,7 +54,7 @@ export const PROCESSABLE_HISTORY_TYPES = [
 export const DEFAULT_CACHE_TTLS = {
 	SIGNAL_STORE: 5 * 60, // 5 minutes
 	MSG_RETRY: 60 * 60, // 1 hour
-	CALL_OFFER: 5 * 60, // 5 minutes
+	CALL_OFFER: 60 * 60, // 1 hour
 	USER_DEVICES: 5 * 60 // 5 minutes
 }
 

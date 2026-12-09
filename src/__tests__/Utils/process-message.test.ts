@@ -15,6 +15,7 @@ import type { ILogger } from '../../Utils/logger'
 import processMessage, {
 	cleanMessage,
 	getChatId,
+	parseStubJoinRequestParticipant,
 	parseStubParticipant,
 	resolveSenderReceiptParticipant
 } from '../../Utils/process-message'
@@ -893,5 +894,111 @@ describe('parseStubParticipant & GROUP_PARTICIPANT_* stub resilience', () => {
 				]
 			})
 		)
+	})
+
+	it('parses GROUP_MEMBERSHIP_JOIN_APPROVAL_REQUEST_NON_ADMIN_ADD JSON, raw LID/PN JIDs, and safely ignores malformed/empty parameters', async () => {
+		expect(
+			parseStubJoinRequestParticipant(
+				JSON.stringify({ lid: '123456789012345@lid', pn: '447700900123@s.whatsapp.net' })
+			)
+		).toEqual({
+			lid: '123456789012345@lid',
+			pn: '447700900123@s.whatsapp.net'
+		})
+		expect(parseStubJoinRequestParticipant('123456789012345@lid')).toEqual({
+			lid: '123456789012345@lid'
+		})
+		expect(parseStubJoinRequestParticipant('447700900123@s.whatsapp.net')).toEqual({
+			lid: '447700900123@s.whatsapp.net',
+			pn: '447700900123@s.whatsapp.net'
+		})
+		for (const invalid of [null, undefined, '', '   ', '{malformed', '{}', 'not-a-jid', '120363012@g.us']) {
+			expect(parseStubJoinRequestParticipant(invalid)).toBeUndefined()
+		}
+
+		// 1) JSON { lid, pn }
+		const jsonRun = makeStubContext()
+		await expect(
+			processMessage(
+				{
+					key: {
+						remoteJid: '120363012345678901@g.us',
+						fromMe: false,
+						id: 'JOIN_REQ_JSON',
+						participant: '999888777666555@lid',
+						participantAlt: '447700900999@s.whatsapp.net'
+					},
+					messageTimestamp: 1700000200,
+					messageStubType: WAMessageStubType.GROUP_MEMBERSHIP_JOIN_APPROVAL_REQUEST_NON_ADMIN_ADD,
+					messageStubParameters: [
+						JSON.stringify({ lid: '123456789012345@lid', pn: '447700900123@s.whatsapp.net' }),
+						'created',
+						'non_admin_add'
+					]
+				},
+				jsonRun.ctx
+			)
+		).resolves.toBeUndefined()
+
+		expect(jsonRun.emittedEvents.find(e => e.event === 'group.join-request')?.data).toEqual(
+			expect.objectContaining({
+				id: '120363012345678901@g.us',
+				participant: '123456789012345@lid',
+				participantPn: '447700900123@s.whatsapp.net',
+				action: 'created',
+				method: 'non_admin_add'
+			})
+		)
+
+		// 2) Raw 15-digit @lid JID string
+		const rawLidRun = makeStubContext()
+		await expect(
+			processMessage(
+				{
+					key: {
+						remoteJid: '120363012345678901@g.us',
+						fromMe: false,
+						id: 'JOIN_REQ_RAW_LID',
+						participant: '999888777666555@lid'
+					},
+					messageTimestamp: 1700000201,
+					messageStubType: WAMessageStubType.GROUP_MEMBERSHIP_JOIN_APPROVAL_REQUEST_NON_ADMIN_ADD,
+					messageStubParameters: ['123456789012345@lid', 'created', 'invite_link']
+				},
+				rawLidRun.ctx
+			)
+		).resolves.toBeUndefined()
+
+		expect(rawLidRun.emittedEvents.find(e => e.event === 'group.join-request')?.data).toEqual(
+			expect.objectContaining({
+				id: '120363012345678901@g.us',
+				participant: '123456789012345@lid',
+				participantPn: undefined,
+				action: 'created',
+				method: 'invite_link'
+			})
+		)
+
+		// 3) Malformed / empty / missing stub parameters do not throw or emit undefined participant
+		for (const badParams of [undefined, [], [''], ['{bad-json', 'created']]) {
+			const badRun = makeStubContext()
+			await expect(
+				processMessage(
+					{
+						key: {
+							remoteJid: '120363012345678901@g.us',
+							fromMe: false,
+							id: 'JOIN_REQ_BAD',
+							participant: '999888777666555@lid'
+						},
+						messageTimestamp: 1700000202,
+						messageStubType: WAMessageStubType.GROUP_MEMBERSHIP_JOIN_APPROVAL_REQUEST_NON_ADMIN_ADD,
+						messageStubParameters: badParams as string[] | undefined
+					},
+					badRun.ctx
+				)
+			).resolves.toBeUndefined()
+			expect(badRun.emittedEvents.find(e => e.event === 'group.join-request')).toBeUndefined()
+		}
 	})
 })

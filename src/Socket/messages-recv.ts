@@ -163,7 +163,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		config.callOfferCache ||
 		new SimpleTTLLRUCache<WACallEvent>({
 			max: 1000, // Limit to 1k call offers to prevent memory leak
-			ttlMs: DEFAULT_CACHE_TTLS.CALL_OFFER * 1000 // 5 mins
+			ttlMs: DEFAULT_CACHE_TTLS.CALL_OFFER * 1000 // 1 hour
 		})
 
 	// Debounce identity-change session refreshes per JID to avoid bursts
@@ -2093,6 +2093,10 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				status
 			}
 
+			if (infoChild.attrs.reason !== undefined) {
+				call.reason = infoChild.attrs.reason
+			}
+
 			if (status === 'relaylatency') {
 				const latencyValue = infoChild.attrs.latency || infoChild.attrs['latency_ms'] || infoChild.attrs['latency-ms']
 				const latencyMs = latencyValue ? Number(latencyValue) : undefined
@@ -2114,11 +2118,12 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 			if (existingCall) {
 				call.isVideo = existingCall.isVideo
 				call.isGroup = existingCall.isGroup
+				call.groupJid = call.groupJid || existingCall.groupJid
 				call.callerPn = call.callerPn || existingCall.callerPn
 			}
 
-			// delete data once call has ended
-			if (status === 'reject' || status === 'accept' || status === 'timeout' || status === 'terminate') {
+			// delete data only once call has reached a terminal status (never on 'accept')
+			if (status === 'reject' || status === 'timeout' || status === 'terminate') {
 				await callOfferCache.del(call.id)
 			}
 

@@ -21,4 +21,5 @@ export type WACallEvent = {
 	status: WACallUpdateType
 	offline: boolean
 	latencyMs?: number
+	reason?: string
 }
