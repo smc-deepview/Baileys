@@ -1,9 +1,14 @@
 import { jest } from '@jest/globals'
-import { DEFAULT_CONNECTION_CONFIG } from '../../Defaults'
+import { DEFAULT_CONNECTION_CONFIG, MIN_PREKEY_COUNT } from '../../Defaults'
 import type { AuthenticationState } from '../../Types'
-import { type BinaryNode } from '../../WABinary'
+import type { ILogger } from '../../Utils/logger'
+import { type BinaryNode, S_WHATSAPP_NET } from '../../WABinary'
 
-const sendNode = jest.fn(async () => undefined)
+const sendNode = jest.fn(async (_node: BinaryNode) => undefined)
+const uploadPreKeys = jest.fn<() => Promise<void>>(async () => undefined)
+const assertSessions = jest.fn(async () => true)
+const onUnexpectedError = jest.fn()
+const validateSession = jest.fn(async () => ({ exists: false }))
 const authState = {
 	creds: { me: { id: 'me@s.whatsapp.net', lid: 'me@lid' } },
 	keys: {
@@ -22,6 +27,10 @@ jest.unstable_mockModule('../../Socket/messages-send', () => ({
 	makeMessagesSocket: jest.fn(() => ({
 		authState,
 		sendNode,
+		uploadPreKeys,
+		assertSessions,
+		onUnexpectedError,
+		notificationMutex: { mutex: <T>(fn: () => Promise<T>) => fn() },
 		ws: {
 			on: mockWsOn
 		},
@@ -36,7 +45,8 @@ jest.unstable_mockModule('../../Socket/messages-send', () => ({
 				getLIDForPN: jest.fn(async () => 'other@lid')
 			},
 			decryptMessage: mockDecryptMessage,
-			injectE2ESession: jest.fn()
+			injectE2ESession: jest.fn(),
+			validateSession
 		}
 	}))
 }))
@@ -175,5 +185,236 @@ describe('sendMessageAck', () => {
 		// Ensure it did not send a receipt (retry receipt)
 		const receiptCalls = sendNode.mock.calls.filter(c => c[0].tag === 'receipt')
 		expect(receiptCalls.length).toBe(0)
+	})
+})
+
+const makeLogger = (): ILogger => ({
+	level: 'silent',
+	child: jest.fn().mockReturnThis() as unknown as ILogger['child'],
+	trace: jest.fn(),
+	debug: jest.fn(),
+	info: jest.fn(),
+	warn: jest.fn(),
+	error: jest.fn()
+})
+
+describe('handleEncryptNotification', () => {
+	beforeEach(() => {
+		sendNode.mockClear()
+		uploadPreKeys.mockReset()
+		uploadPreKeys.mockResolvedValue(undefined)
+		assertSessions.mockClear()
+		onUnexpectedError.mockClear()
+		validateSession.mockClear()
+		mockWsOn.mockClear()
+	})
+
+	const setup = () => {
+		const logger = makeLogger()
+		makeMessagesRecvSocket({
+			...DEFAULT_CONNECTION_CONFIG,
+			logger,
+			auth: authState as unknown as AuthenticationState
+		})
+		const onNotification = mockWsOn.mock.calls.find(c => c[0] === 'CB:notification')![1] as (
+			node: BinaryNode
+		) => Promise<void>
+		return { onNotification, logger }
+	}
+
+	const expectEncryptNotificationAck = (id: string, to: string = S_WHATSAPP_NET) => {
+		expect(sendNode).toHaveBeenCalledTimes(1)
+		expect(sendNode).toHaveBeenCalledWith({
+			tag: 'ack',
+			attrs: {
+				id,
+				to,
+				class: 'notification',
+				type: 'encrypt'
+			}
+		})
+	}
+
+	it('logs info, skips uploadPreKeys, does not report unexpected error, and still ACKs when <count> child is missing', async () => {
+		const { onNotification, logger } = setup()
+		const node: BinaryNode = {
+			tag: 'notification',
+			attrs: {
+				id: 'enc-missing-count-1',
+				from: S_WHATSAPP_NET,
+				type: 'encrypt'
+			},
+			content: []
+		}
+
+		await onNotification(node)
+
+		expect(onUnexpectedError).not.toHaveBeenCalled()
+		expect(logger.error).not.toHaveBeenCalled()
+		expect(logger.warn).not.toHaveBeenCalled()
+		expect(logger.info).toHaveBeenCalledWith({ node }, 'encrypt notification from server missing count child')
+		expect(uploadPreKeys).not.toHaveBeenCalled()
+		expectEncryptNotificationAck('enc-missing-count-1')
+	})
+
+	it('logs info, skips uploadPreKeys, and still ACKs when <count> child has no value attribute', async () => {
+		const { onNotification, logger } = setup()
+		const node: BinaryNode = {
+			tag: 'notification',
+			attrs: {
+				id: 'enc-missing-value-1',
+				from: S_WHATSAPP_NET,
+				type: 'encrypt'
+			},
+			content: [{ tag: 'count', attrs: {} }]
+		}
+
+		await onNotification(node)
+
+		expect(onUnexpectedError).not.toHaveBeenCalled()
+		expect(logger.error).not.toHaveBeenCalled()
+		expect(logger.warn).not.toHaveBeenCalled()
+		expect(logger.info).toHaveBeenCalledWith({ node }, 'encrypt notification from server missing count child')
+		expect(uploadPreKeys).not.toHaveBeenCalled()
+		expectEncryptNotificationAck('enc-missing-value-1')
+	})
+
+	it.each(['', '   '])('logs warn, skips uploadPreKeys, and still ACKs for empty/whitespace count value %j', async rawCount => {
+		const { onNotification, logger } = setup()
+		const node: BinaryNode = {
+			tag: 'notification',
+			attrs: {
+				id: `enc-empty-${rawCount.length}`,
+				from: S_WHATSAPP_NET,
+				type: 'encrypt'
+			},
+			content: [{ tag: 'count', attrs: { value: rawCount } }]
+		}
+
+		await onNotification(node)
+
+		expect(onUnexpectedError).not.toHaveBeenCalled()
+		expect(logger.error).not.toHaveBeenCalled()
+		expect(logger.warn).toHaveBeenCalledWith(
+			{ node, rawCount },
+			'encrypt notification from server has invalid count value'
+		)
+		expect(uploadPreKeys).not.toHaveBeenCalled()
+		expectEncryptNotificationAck(`enc-empty-${rawCount.length}`)
+	})
+
+	it.each(['abc', '-1', '3.5', '12px'])(
+		'logs warn, skips uploadPreKeys, and still ACKs for non-numeric count value %j',
+		async rawCount => {
+			const { onNotification, logger } = setup()
+			const node: BinaryNode = {
+				tag: 'notification',
+				attrs: {
+					id: `enc-invalid-${rawCount}`,
+					from: S_WHATSAPP_NET,
+					type: 'encrypt'
+				},
+				content: [{ tag: 'count', attrs: { value: rawCount } }]
+			}
+
+			await onNotification(node)
+
+			expect(onUnexpectedError).not.toHaveBeenCalled()
+			expect(logger.error).not.toHaveBeenCalled()
+			expect(logger.warn).toHaveBeenCalledWith(
+				{ node, rawCount },
+				'encrypt notification from server has invalid count value'
+			)
+			expect(uploadPreKeys).not.toHaveBeenCalled()
+			expectEncryptNotificationAck(`enc-invalid-${rawCount}`)
+		}
+	)
+
+	it('uploads pre-keys and ACKs when valid numeric count is below MIN_PREKEY_COUNT', async () => {
+		const { onNotification, logger } = setup()
+		const lowCount = MIN_PREKEY_COUNT - 1
+		const node: BinaryNode = {
+			tag: 'notification',
+			attrs: {
+				id: 'enc-low-count',
+				from: S_WHATSAPP_NET,
+				type: 'encrypt'
+			},
+			content: [{ tag: 'count', attrs: { value: ` ${lowCount} ` } }]
+		}
+
+		await onNotification(node)
+
+		expect(onUnexpectedError).not.toHaveBeenCalled()
+		expect(logger.warn).not.toHaveBeenCalled()
+		expect(logger.error).not.toHaveBeenCalled()
+		expect(logger.debug).toHaveBeenCalledWith(
+			{ count: lowCount, shouldUploadMorePreKeys: true },
+			'recv pre-key count'
+		)
+		expect(uploadPreKeys).toHaveBeenCalledTimes(1)
+		expectEncryptNotificationAck('enc-low-count')
+	})
+
+	it('does not upload pre-keys and ACKs when valid numeric count is >= MIN_PREKEY_COUNT', async () => {
+		const { onNotification, logger } = setup()
+		const node: BinaryNode = {
+			tag: 'notification',
+			attrs: {
+				id: 'enc-sufficient-count',
+				from: S_WHATSAPP_NET,
+				type: 'encrypt'
+			},
+			content: [{ tag: 'count', attrs: { value: String(MIN_PREKEY_COUNT) } }]
+		}
+
+		await onNotification(node)
+
+		expect(onUnexpectedError).not.toHaveBeenCalled()
+		expect(logger.warn).not.toHaveBeenCalled()
+		expect(logger.error).not.toHaveBeenCalled()
+		expect(logger.debug).toHaveBeenCalledWith(
+			{ count: MIN_PREKEY_COUNT, shouldUploadMorePreKeys: false },
+			'recv pre-key count'
+		)
+		expect(uploadPreKeys).not.toHaveBeenCalled()
+		expectEncryptNotificationAck('enc-sufficient-count')
+	})
+
+	it('deduplicates concurrent in-flight uploadPreKeys for the same stanza id and cleans up after completion', async () => {
+		let resolveUpload!: () => void
+		uploadPreKeys.mockImplementationOnce(
+			() =>
+				new Promise<void>(resolve => {
+					resolveUpload = resolve
+				})
+		)
+
+		const { onNotification } = setup()
+		const node: BinaryNode = {
+			tag: 'notification',
+			attrs: {
+				id: 'enc-dedup-id',
+				from: S_WHATSAPP_NET,
+				type: 'encrypt'
+			},
+			content: [{ tag: 'count', attrs: { value: '0' } }]
+		}
+
+		const firstPromise = onNotification(node)
+		// Yield microtask so first notification enters uploadPreKeys
+		await Promise.resolve()
+		expect(uploadPreKeys).toHaveBeenCalledTimes(1)
+
+		// Duplicate stanza while first uploadPreKeys is still in flight
+		await onNotification(node)
+		expect(uploadPreKeys).toHaveBeenCalledTimes(1)
+
+		resolveUpload()
+		await firstPromise
+
+		// After completion, inFlightPreKeyLow cleanup allows a subsequent notification with the same id
+		await onNotification(node)
+		expect(uploadPreKeys).toHaveBeenCalledTimes(2)
 	})
 })

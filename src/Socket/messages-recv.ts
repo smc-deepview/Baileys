@@ -793,7 +793,18 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 			}
 
 			const countChild = getBinaryNodeChild(node, 'count')
-			const count = +countChild!.attrs.value!
+			const rawCount = countChild?.attrs?.value
+			if (rawCount === undefined) {
+				logger.info({ node }, 'encrypt notification from server missing count child')
+				return
+			}
+
+			if (typeof rawCount !== 'string' || !/^\d+$/.test(rawCount.trim())) {
+				logger.warn({ node, rawCount }, 'encrypt notification from server has invalid count value')
+				return
+			}
+
+			const count = Number(rawCount.trim())
 			const shouldUploadMorePreKeys = count < MIN_PREKEY_COUNT
 
 			logger.debug({ count, shouldUploadMorePreKeys }, 'recv pre-key count')
