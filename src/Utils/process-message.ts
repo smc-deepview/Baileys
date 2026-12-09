@@ -66,6 +66,90 @@ const REAL_MSG_STUB_TYPES = new Set([
 
 const REAL_MSG_REQ_ME_STUB_TYPES = new Set([WAMessageStubType.GROUP_PARTICIPANT_ADD])
 
+export const parseStubParticipant = (raw: string): GroupParticipant | undefined => {
+	if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+		const obj = raw as Record<string, unknown>
+		const fallbackId =
+			typeof obj.id === 'string' && obj.id.trim()
+				? obj.id
+				: typeof obj.phoneNumber === 'string' && obj.phoneNumber.trim()
+					? obj.phoneNumber
+					: typeof obj.lid === 'string' && obj.lid.trim()
+						? obj.lid
+						: undefined
+		return fallbackId ? ({ ...obj, id: fallbackId } as GroupParticipant) : undefined
+	}
+
+	if (typeof raw !== 'string') {
+		return undefined
+	}
+
+	const trimmed = raw.trim()
+	if (!trimmed) {
+		return undefined
+	}
+
+	if (trimmed.startsWith('{')) {
+		try {
+			const parsed = JSON.parse(trimmed)
+			if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+				const obj = parsed as Record<string, unknown>
+				const fallbackId =
+					typeof obj.id === 'string' && obj.id.trim()
+						? obj.id
+						: typeof obj.phoneNumber === 'string' && obj.phoneNumber.trim()
+							? obj.phoneNumber
+							: typeof obj.lid === 'string' && obj.lid.trim()
+								? obj.lid
+								: undefined
+				if (fallbackId) {
+					return { ...obj, id: fallbackId } as GroupParticipant
+				}
+			}
+		} catch {
+			return undefined
+		}
+
+		return undefined
+	}
+
+	if (trimmed.startsWith('"')) {
+		try {
+			const parsed = JSON.parse(trimmed)
+			return typeof parsed === 'string' ? parseStubParticipant(parsed) : undefined
+		} catch {
+			return undefined
+		}
+	}
+
+	if (/\s/.test(trimmed)) {
+		return undefined
+	}
+
+	const decoded = jidDecode(trimmed)
+	if (!decoded?.user || !decoded.server || decoded.server.includes('@')) {
+		return undefined
+	}
+
+	return { id: trimmed }
+}
+
+const parseStubParticipants = (params: unknown[] | null | undefined): GroupParticipant[] => {
+	if (!Array.isArray(params)) {
+		return []
+	}
+
+	const result: GroupParticipant[] = []
+	for (const entry of params) {
+		const parsed = parseStubParticipant(entry as string)
+		if (parsed) {
+			result.push(parsed)
+		}
+	}
+
+	return result
+}
+
 async function storeTcTokensFromHistorySync(
 	chats: Chat[],
 	signalRepository: SignalRepositoryWithLIDStore,
@@ -867,12 +951,12 @@ const processMessage = async (
 
 		switch (message.messageStubType) {
 			case WAMessageStubType.GROUP_PARTICIPANT_CHANGE_NUMBER:
-				participants = message.messageStubParameters.map((a: any) => JSON.parse(a as string)) || []
+				participants = parseStubParticipants(message.messageStubParameters)
 				emitParticipantsUpdate('modify')
 				break
 			case WAMessageStubType.GROUP_PARTICIPANT_LEAVE:
 			case WAMessageStubType.GROUP_PARTICIPANT_REMOVE:
-				participants = message.messageStubParameters.map((a: any) => JSON.parse(a as string)) || []
+				participants = parseStubParticipants(message.messageStubParameters)
 				emitParticipantsUpdate('remove')
 				// mark the chat read only if you left the group
 				if (participantsIncludesMe()) {
@@ -883,7 +967,7 @@ const processMessage = async (
 			case WAMessageStubType.GROUP_PARTICIPANT_ADD:
 			case WAMessageStubType.GROUP_PARTICIPANT_INVITE:
 			case WAMessageStubType.GROUP_PARTICIPANT_ADD_REQUEST_JOIN:
-				participants = message.messageStubParameters.map((a: any) => JSON.parse(a as string)) || []
+				participants = parseStubParticipants(message.messageStubParameters)
 				if (participantsIncludesMe()) {
 					chat.readOnly = false
 				}
@@ -891,11 +975,11 @@ const processMessage = async (
 				emitParticipantsUpdate('add')
 				break
 			case WAMessageStubType.GROUP_PARTICIPANT_DEMOTE:
-				participants = message.messageStubParameters.map((a: any) => JSON.parse(a as string)) || []
+				participants = parseStubParticipants(message.messageStubParameters)
 				emitParticipantsUpdate('demote')
 				break
 			case WAMessageStubType.GROUP_PARTICIPANT_PROMOTE:
-				participants = message.messageStubParameters.map((a: any) => JSON.parse(a as string)) || []
+				participants = parseStubParticipants(message.messageStubParameters)
 				emitParticipantsUpdate('promote')
 				break
 			case WAMessageStubType.GROUP_CHANGE_ANNOUNCE:

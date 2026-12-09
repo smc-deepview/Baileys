@@ -793,7 +793,7 @@ export const normalizeMessageContent = (content: WAMessageContent | null | undef
 	// set max iterations to prevent an infinite loop
 	for (let i = 0; i < 5; i++) {
 		const inner = getFutureProofMessage(content)
-		if (!inner) {
+		if (!inner?.message) {
 			break
 		}
 
@@ -812,7 +812,21 @@ export const normalizeMessageContent = (content: WAMessageContent | null | undef
 			message?.editedMessage ||
 			message?.associatedChildMessage ||
 			message?.groupStatusMessage ||
-			message?.groupStatusMessageV2
+			message?.groupStatusMessageV2 ||
+			message?.lottieStickerMessage ||
+			message?.groupMentionedMessage ||
+			message?.limitSharingMessage ||
+			message?.botInvokeMessage ||
+			message?.botForwardedMessage ||
+			message?.botTaskMessage ||
+			message?.pollCreationMessageV4 ||
+			message?.eventCoverImage ||
+			message?.pollCreationOptionImageMessage ||
+			message?.statusMentionMessage ||
+			message?.groupStatusMentionMessage ||
+			message?.statusAddYours ||
+			message?.questionMessage ||
+			message?.questionReplyMessage
 		)
 	}
 }

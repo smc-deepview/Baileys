@@ -9,9 +9,15 @@ import type {
 	SignalRepositoryWithLIDStore,
 	WAMessage
 } from '../../Types'
+import { WAMessageStubType } from '../../Types'
 import { initAuthCreds } from '../../Utils/auth-utils'
 import type { ILogger } from '../../Utils/logger'
-import processMessage, { cleanMessage, getChatId, resolveSenderReceiptParticipant } from '../../Utils/process-message'
+import processMessage, {
+	cleanMessage,
+	getChatId,
+	parseStubParticipant,
+	resolveSenderReceiptParticipant
+} from '../../Utils/process-message'
 import { TC_TOKEN_INDEX_KEY } from '../../Utils/tc-token-utils'
 
 const createBaseMessage = (key: Partial<WAMessage['key']>, message?: Partial<WAMessage['message']>): WAMessage => {
@@ -693,5 +699,199 @@ describe('processMessage history sync resilience', () => {
 		const { ctx: skipCtx, emittedEvents: skipEvents } = makeContext({ shouldProcessHistoryMsg: false })
 		await processMessage(makeHistorySyncMessage(onDemandPayload), skipCtx)
 		expect(skipEvents).toEqual([])
+	})
+})
+
+describe('parseStubParticipant & GROUP_PARTICIPANT_* stub resilience', () => {
+	const makeStubContext = () => {
+		const emittedEvents: Array<{ event: string; data: unknown }> = []
+		const ev = {
+			emit: jest.fn((event: string, data: unknown) => {
+				emittedEvents.push({ event, data })
+				return true
+			})
+		} as unknown as BaileysEventEmitter
+
+		const creds: AuthenticationCreds = {
+			...initAuthCreds(),
+			me: { id: '447700900001@s.whatsapp.net', lid: '111111111111111@lid' }
+		}
+
+		const keyStore = {
+			get: jest.fn(async () => ({})),
+			set: jest.fn(async () => undefined),
+			isInTransaction: () => false,
+			transaction: async <T>(work: () => Promise<T>) => work()
+		} as unknown as SignalKeyStoreWithTransaction
+
+		const signalRepository = {
+			lidMapping: {
+				getLIDForPN: jest.fn(async () => null),
+				getPNForLID: jest.fn(async () => null),
+				storeLIDPNMappings: jest.fn(async () => [])
+			}
+		} as unknown as SignalRepositoryWithLIDStore
+
+		return {
+			emittedEvents,
+			ctx: {
+				shouldProcessHistoryMsg: false,
+				ev,
+				creds,
+				signalRepository,
+				keyStore,
+				options: {},
+				getMessage: async () => undefined
+			}
+		}
+	}
+
+	it('parses JSON-serialized GroupParticipant objects and raw LID/PN JID strings while ignoring malformed/empty entries', () => {
+		expect(
+			parseStubParticipant(
+				JSON.stringify({
+					id: '123456789012345@lid',
+					phoneNumber: '447700900123@s.whatsapp.net',
+					admin: 'admin'
+				})
+			)
+		).toEqual({
+			id: '123456789012345@lid',
+			phoneNumber: '447700900123@s.whatsapp.net',
+			admin: 'admin'
+		})
+
+		// Exact 15-digit @lid string that previously triggered JSON.parse SyntaxError at position 15
+		expect(parseStubParticipant('123456789012345@lid')).toEqual({ id: '123456789012345@lid' })
+		expect(parseStubParticipant('447700900123@s.whatsapp.net')).toEqual({ id: '447700900123@s.whatsapp.net' })
+		expect(parseStubParticipant(JSON.stringify('447700900123@s.whatsapp.net'))).toEqual({
+			id: '447700900123@s.whatsapp.net'
+		})
+
+		// Malformed & empty inputs return undefined safely without throwing
+		for (const invalid of [
+			'',
+			'   ',
+			'{malformed-json',
+			'{}',
+			'[1, 2, 3]',
+			'not-a-jid',
+			'@lid',
+			'12345@',
+			'12345@lid@extra',
+			'has space@lid',
+			null as unknown as string,
+			undefined as unknown as string
+		]) {
+			expect(parseStubParticipant(invalid)).toBeUndefined()
+		}
+	})
+
+	it('processes GROUP_PARTICIPANT_CHANGE_NUMBER with JSON GroupParticipant objects without throwing', async () => {
+		const { ctx, emittedEvents } = makeStubContext()
+		const msg: WAMessage = {
+			key: {
+				remoteJid: '120363012345678901@g.us',
+				fromMe: false,
+				id: 'STUB_MODIFY_JSON',
+				participant: '999888777666555@lid',
+				participantAlt: '447700900999@s.whatsapp.net'
+			},
+			messageTimestamp: 1700000100,
+			messageStubType: WAMessageStubType.GROUP_PARTICIPANT_CHANGE_NUMBER,
+			messageStubParameters: [
+				JSON.stringify({
+					id: '123456789012345@lid',
+					phoneNumber: '447700900123@s.whatsapp.net',
+					admin: null
+				})
+			]
+		}
+
+		await expect(processMessage(msg, ctx)).resolves.toBeUndefined()
+
+		const participantEvent = emittedEvents.find(e => e.event === 'group-participants.update')
+		expect(participantEvent).toBeDefined()
+		expect(participantEvent?.data).toEqual(
+			expect.objectContaining({
+				id: '120363012345678901@g.us',
+				action: 'modify',
+				participants: [
+					{
+						id: '123456789012345@lid',
+						phoneNumber: '447700900123@s.whatsapp.net',
+						admin: null
+					}
+				]
+			})
+		)
+	})
+
+	it('processes GROUP_PARTICIPANT_CHANGE_NUMBER with raw 15-digit @lid JID strings without SyntaxError at position 15', async () => {
+		const { ctx, emittedEvents } = makeStubContext()
+		const msg: WAMessage = {
+			key: {
+				remoteJid: '120363012345678901@g.us',
+				fromMe: false,
+				id: 'STUB_MODIFY_RAW_LID',
+				participant: '999888777666555@lid'
+			},
+			messageTimestamp: 1700000101,
+			messageStubType: WAMessageStubType.GROUP_PARTICIPANT_CHANGE_NUMBER,
+			messageStubParameters: ['123456789012345@lid', '447700900123@s.whatsapp.net', '', '{bad-json']
+		}
+
+		await expect(processMessage(msg, ctx)).resolves.toBeUndefined()
+
+		const participantEvent = emittedEvents.find(e => e.event === 'group-participants.update')
+		expect(participantEvent).toBeDefined()
+		expect(participantEvent?.data).toEqual(
+			expect.objectContaining({
+				id: '120363012345678901@g.us',
+				action: 'modify',
+				participants: [{ id: '123456789012345@lid' }, { id: '447700900123@s.whatsapp.net' }]
+			})
+		)
+	})
+
+	it.each([
+		[WAMessageStubType.GROUP_PARTICIPANT_ADD, 'add'],
+		[WAMessageStubType.GROUP_PARTICIPANT_INVITE, 'add'],
+		[WAMessageStubType.GROUP_PARTICIPANT_ADD_REQUEST_JOIN, 'add'],
+		[WAMessageStubType.GROUP_PARTICIPANT_REMOVE, 'remove'],
+		[WAMessageStubType.GROUP_PARTICIPANT_LEAVE, 'remove'],
+		[WAMessageStubType.GROUP_PARTICIPANT_PROMOTE, 'promote'],
+		[WAMessageStubType.GROUP_PARTICIPANT_DEMOTE, 'demote']
+	] as const)('handles history-sync raw JIDs and mixed JSON across stubType %s -> action %s', async (stubType, expectedAction) => {
+		const { ctx, emittedEvents } = makeStubContext()
+		const msg: WAMessage = {
+			key: {
+				remoteJid: '120363012345678901@g.us',
+				fromMe: false,
+				id: `STUB_${stubType}`,
+				participant: '999888777666555@lid'
+			},
+			messageTimestamp: 1700000102,
+			messageStubType: stubType,
+			messageStubParameters: [
+				'123456789012345@lid',
+				JSON.stringify({ id: '447700900123@s.whatsapp.net', admin: 'admin' }),
+				'',
+				'not_a_jid'
+			]
+		}
+
+		await expect(processMessage(msg, ctx)).resolves.toBeUndefined()
+
+		const participantEvent = emittedEvents.find(e => e.event === 'group-participants.update')
+		expect(participantEvent?.data).toEqual(
+			expect.objectContaining({
+				action: expectedAction,
+				participants: [
+					{ id: '123456789012345@lid' },
+					{ id: '447700900123@s.whatsapp.net', admin: 'admin' }
+				]
+			})
+		)
 	})
 })

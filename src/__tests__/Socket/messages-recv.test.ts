@@ -1,6 +1,6 @@
 import { jest } from '@jest/globals'
 import { DEFAULT_CONNECTION_CONFIG, MIN_PREKEY_COUNT } from '../../Defaults'
-import type { AuthenticationState } from '../../Types'
+import { type AuthenticationState, type WAMessage, WAMessageStubType } from '../../Types'
 import type { ILogger } from '../../Utils/logger'
 import { type BinaryNode, S_WHATSAPP_NET } from '../../WABinary'
 
@@ -9,6 +9,7 @@ const uploadPreKeys = jest.fn<() => Promise<void>>(async () => undefined)
 const assertSessions = jest.fn(async () => true)
 const onUnexpectedError = jest.fn()
 const validateSession = jest.fn(async () => ({ exists: false }))
+const upsertMessage = jest.fn(async (_msg: WAMessage, _type: 'notify' | 'append') => undefined)
 const authState = {
 	creds: { me: { id: 'me@s.whatsapp.net', lid: 'me@lid' } },
 	keys: {
@@ -30,6 +31,7 @@ jest.unstable_mockModule('../../Socket/messages-send', () => ({
 		uploadPreKeys,
 		assertSessions,
 		onUnexpectedError,
+		upsertMessage,
 		notificationMutex: { mutex: <T>(fn: () => Promise<T>) => fn() },
 		ws: {
 			on: mockWsOn
@@ -416,5 +418,105 @@ describe('handleEncryptNotification', () => {
 		// After completion, inFlightPreKeyLow cleanup allows a subsequent notification with the same id
 		await onNotification(node)
 		expect(uploadPreKeys).toHaveBeenCalledTimes(2)
+	})
+})
+
+describe('handleGroupNotification (<modify> GROUP_PARTICIPANT_CHANGE_NUMBER)', () => {
+	beforeEach(() => {
+		sendNode.mockClear()
+		onUnexpectedError.mockClear()
+		upsertMessage.mockClear()
+		mockWsOn.mockClear()
+	})
+
+	const setup = () => {
+		const logger = makeLogger()
+		makeMessagesRecvSocket({
+			...DEFAULT_CONNECTION_CONFIG,
+			logger,
+			auth: authState as unknown as AuthenticationState
+		})
+		const onNotification = mockWsOn.mock.calls.find(c => c[0] === 'CB:notification')![1] as (
+			node: BinaryNode
+		) => Promise<void>
+		return { onNotification, logger }
+	}
+
+	it('serializes <modify> participant children as JSON GroupParticipant strings matching add/remove/promote/demote', async () => {
+		const { onNotification } = setup()
+		const node: BinaryNode = {
+			tag: 'notification',
+			attrs: {
+				id: 'gp2-modify-lid-1',
+				from: '120363012345678901@g.us',
+				participant: '999888777666555@lid',
+				participant_pn: '447700900999@s.whatsapp.net',
+				type: 'w:gp2',
+				t: '1700000123'
+			},
+			content: [
+				{
+					tag: 'modify',
+					attrs: {},
+					content: [
+						{
+							tag: 'participant',
+							attrs: {
+								jid: '123456789012345@lid',
+								phone_number: '447700900123@s.whatsapp.net',
+								participant_username: 'alice_user'
+							}
+						},
+						{
+							tag: 'participant',
+							attrs: {
+								jid: '447700900456@s.whatsapp.net',
+								lid: '543210987654321@lid',
+								type: 'admin'
+							}
+						},
+						{
+							tag: 'participant',
+							attrs: {}
+						}
+					]
+				}
+			]
+		}
+
+		await onNotification(node)
+
+		expect(onUnexpectedError).not.toHaveBeenCalled()
+		expect(upsertMessage).toHaveBeenCalledTimes(1)
+		const [upsertedMsg, upsertType] = upsertMessage.mock.calls[0]!
+		expect(upsertType).toBe('append')
+		expect(upsertedMsg.messageStubType).toBe(WAMessageStubType.GROUP_PARTICIPANT_CHANGE_NUMBER)
+		expect(upsertedMsg.messageStubParameters).toHaveLength(2)
+
+		const parsedParams = (upsertedMsg.messageStubParameters as string[]).map(p => JSON.parse(p))
+		expect(parsedParams).toEqual([
+			{
+				id: '123456789012345@lid',
+				phoneNumber: '447700900123@s.whatsapp.net',
+				username: 'alice_user',
+				admin: null
+			},
+			{
+				id: '447700900456@s.whatsapp.net',
+				lid: '543210987654321@lid',
+				admin: 'admin'
+			}
+		])
+
+		expect(sendNode).toHaveBeenCalledWith({
+			tag: 'ack',
+			attrs: {
+				id: 'gp2-modify-lid-1',
+				to: '120363012345678901@g.us',
+				participant: '999888777666555@lid',
+				class: 'notification',
+				type: 'w:gp2'
+			}
+		})
 	})
 })
