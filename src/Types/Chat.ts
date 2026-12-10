@@ -47,6 +47,8 @@ export type BotListInfo = {
 export type ChatMutation = {
 	syncAction: proto.ISyncActionData
 	index: string[]
+	operation?: proto.SyncdMutation.SyncdOperation
+	fromSnapshot?: boolean
 }
 
 export type WAPatchCreate = {

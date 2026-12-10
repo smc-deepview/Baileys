@@ -546,7 +546,7 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		})
 	}
 
-	const newAppStateChunkHandler = (isInitialSync: boolean) => {
+	const newAppStateChunkHandler = (isInitialSync: boolean, fromSnapshot = false) => {
 		return {
 			onMutation(mutation: ChatMutation) {
 				processSyncAction(
@@ -554,7 +554,8 @@ export const makeChatsSocket = (config: SocketConfig) => {
 					ev,
 					authState.creds.me!,
 					isInitialSync ? { accountSettings: authState.creds.accountSettings } : undefined,
-					logger
+					logger,
+					fromSnapshot || Boolean(mutation.fromSnapshot)
 				)
 			}
 		}
@@ -580,6 +581,14 @@ export const makeChatsSocket = (config: SocketConfig) => {
 			// otherwise when we resync from scratch -- all notifications will fire
 			const initialVersionMap: { [T in WAPatchName]?: number } = {}
 			const globalMutationMap: ChatMutationMap = {}
+			const assignMutations = (source: ChatMutationMap, fromSnapshot: boolean) => {
+				for (const mutationKey in source) {
+					globalMutationMap[mutationKey] = {
+						...source[mutationKey]!,
+						fromSnapshot
+					}
+				}
+			}
 
 			await authState.keys.transaction(async () => {
 				const collectionsToHandle = new Set<string>(collections)
@@ -663,7 +672,7 @@ export const makeChatsSocket = (config: SocketConfig) => {
 									logger
 								)
 								states[name] = newState
-								Object.assign(globalMutationMap, mutationMap)
+								assignMutations(mutationMap, true)
 
 								logger.info(`restored state of ${name} from snapshot to v${newState.version} with mutations`)
 
@@ -689,7 +698,7 @@ export const makeChatsSocket = (config: SocketConfig) => {
 								logger.info(`synced ${name} to v${newState.version}`)
 								initialVersionMap[name] = newState.version
 
-								Object.assign(globalMutationMap, mutationMap)
+								assignMutations(mutationMap, false)
 							}
 
 							if (hasMorePatches) {

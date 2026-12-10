@@ -1,3 +1,5 @@
+import type { proto } from '../../WAProto/index.js'
+
 export type WACallUpdateType =
 	| 'offer'
 	| 'ringing'
@@ -22,4 +24,11 @@ export type WACallEvent = {
 	offline: boolean
 	latencyMs?: number
 	reason?: string
+}
+
+export type WACallLogEvent = {
+	record: proto.ICallLogRecord
+	index: string[]
+	isInitialSync: boolean
+	fromSnapshot: boolean
 }

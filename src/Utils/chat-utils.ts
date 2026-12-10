@@ -230,7 +230,8 @@ export const decodeSyncdMutations = async (
 	initialState: LTHashState,
 	getAppStateSyncKey: FetchAppStateSyncKey,
 	onMutation: (mutation: ChatMutation) => void,
-	validateMacs: boolean
+	validateMacs: boolean,
+	fromSnapshot = false
 ) => {
 	const ltGenerator = makeLtHashGenerator(initialState)
 	const derivedKeyCache = new Map<string, ReturnType<typeof mutationKeys>>()
@@ -241,7 +242,10 @@ export const decodeSyncdMutations = async (
 	for (const msgMutation of msgMutations) {
 		// if it's a syncdmutation, get the operation property
 		// otherwise, if it's only a record -- it'll be a SET mutation
-		const operation = 'operation' in msgMutation ? msgMutation.operation : proto.SyncdMutation.SyncdOperation.SET
+		const operation =
+			'operation' in msgMutation && msgMutation.operation !== undefined && msgMutation.operation !== null
+				? msgMutation.operation
+				: proto.SyncdMutation.SyncdOperation.SET
 		const record =
 			'record' in msgMutation && !!msgMutation.record ? msgMutation.record : (msgMutation as proto.ISyncdRecord)
 
@@ -260,7 +264,7 @@ export const decodeSyncdMutations = async (
 		const encContent = content.subarray(0, -32)
 		const ogValueMac = content.subarray(-32)
 		if (validateMacs) {
-			const contentHmac = generateMac(operation!, encContent, record.keyId!.id!, key.valueMacKey)
+			const contentHmac = generateMac(operation, encContent, record.keyId!.id!, key.valueMacKey)
 			if (Buffer.compare(contentHmac, ogValueMac) !== 0) {
 				// HMAC verification failed — skip this record
 				continue
@@ -285,12 +289,12 @@ export const decodeSyncdMutations = async (
 		}
 
 		const indexStr = Buffer.from(syncAction.index!).toString()
-		onMutation({ syncAction, index: JSON.parse(indexStr) })
+		onMutation({ syncAction, index: JSON.parse(indexStr), operation, fromSnapshot })
 
 		ltGenerator.mix({
 			indexMac: record.index!.blob!,
 			valueMac: ogValueMac,
-			operation: operation!
+			operation
 		})
 	}
 
@@ -460,7 +464,8 @@ export const decodeSyncdSnapshot = async (
 					mutationMap[index!] = mutation
 				}
 			: () => {},
-		validateMacs
+		validateMacs,
+		true
 	)
 	newState.hash = hash
 	newState.indexValueMap = indexValueMap
@@ -843,12 +848,14 @@ export const processSyncAction = (
 	ev: BaileysEventEmitter,
 	me: Contact,
 	initialSyncOpts?: InitialAppStateSyncOptions,
-	logger?: ILogger
+	logger?: ILogger,
+	fromSnapshot = false
 ) => {
 	const isInitialSync = !!initialSyncOpts
+	const isFromSnapshot = fromSnapshot || Boolean(syncAction.fromSnapshot)
 	const accountSettings = initialSyncOpts?.accountSettings
 
-	logger?.trace({ syncAction, initialSync: !!initialSyncOpts }, 'processing sync action')
+	logger?.trace({ syncAction, initialSync: !!initialSyncOpts, fromSnapshot: isFromSnapshot }, 'processing sync action')
 
 	const {
 		syncAction: { value: action },
@@ -1028,6 +1035,24 @@ export const processSyncAction = (
 		ev.emit('settings.update', {
 			setting: 'channelsPersonalisedRecommendation',
 			value: action.privacySettingChannelsPersonalisedRecommendationAction
+		})
+	} else if (action?.callLogAction || type === 'call_log') {
+		if (syncAction.operation === proto.SyncdMutation.SyncdOperation.REMOVE) {
+			logger?.debug({ syncAction, id }, 'ignoring REMOVE call_log sync action')
+			return
+		}
+
+		const record = action?.callLogAction?.callLogRecord
+		if (!record) {
+			logger?.debug({ syncAction, id }, 'ignoring call_log sync action without callLogRecord')
+			return
+		}
+
+		ev.emit('call.log', {
+			record,
+			index: syncAction.index,
+			isInitialSync,
+			fromSnapshot: isFromSnapshot
 		})
 	} else {
 		logger?.debug({ syncAction, id }, 'unprocessable update')
