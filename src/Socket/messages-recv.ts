@@ -152,6 +152,8 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 	/** this mutex ensures that each retryRequest will wait for the previous one to finish */
 	const retryMutex = makeMutex()
+	/** serializes history sync backpressure + download/upsert without blocking live messages or peer key shares */
+	const historySyncMutex = makeMutex()
 
 	const msgRetryCache =
 		config.msgRetryCounterCache ||
@@ -1837,7 +1839,14 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				}
 			}
 
-			const chatKey = msg.key?.remoteJid || node.attrs.from || '__default__';
+			let deferredHistoryDelivery:
+				| {
+						historyMsg: proto.Message.IHistorySyncNotification
+						receiptJid: string | undefined
+				  }
+				| undefined
+
+			const chatKey = msg.key?.remoteJid || node.attrs.from || '__default__'
 			await messageMutex.mutex(chatKey, async () => {
 				await decrypt()
 
@@ -2043,6 +2052,10 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 						const isAnyHistoryMsg = getHistoryMsg(msg.message!)
 						if (isAnyHistoryMsg) {
 							histSyncReceiptJid = jidNormalizedUser(msg.key.remoteJid!)
+							deferredHistoryDelivery = {
+								historyMsg: isAnyHistoryMsg,
+								receiptJid: histSyncReceiptJid
+							}
 						}
 					} else {
 						acked = true
@@ -2053,12 +2066,15 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 				cleanMessage(msg, authState.creds.me!.id, authState.creds.me!.lid!)
 
-				await upsertMessage(msg, node.attrs.offline ? 'append' : 'notify')
-
-				if (histSyncReceiptJid) {
-					await sendReceipt(histSyncReceiptJid, undefined, [msg.key.id!], 'hist_sync')
+				if (!deferredHistoryDelivery) {
+					await deliverDecryptedMessage(msg, !!node.attrs.offline, undefined, histSyncReceiptJid)
 				}
 			})
+
+			if (deferredHistoryDelivery) {
+				const { historyMsg, receiptJid } = deferredHistoryDelivery
+				await historySyncMutex.mutex(() => deliverDecryptedMessage(msg, !!node.attrs.offline, historyMsg, receiptJid))
+			}
 		} catch (error) {
 			logger.error({ err: error, node: binaryNodeToString(node) }, 'error in handling message')
 			if (!acked) {
@@ -2222,6 +2238,53 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		}
 	}
 
+	const upsertReceivedMessage = async (msg: WAMessage, isOffline: boolean) => {
+		if (isOffline) {
+			await upsertMessage(msg, 'append')
+			return
+		}
+
+		ev.flushIfIdle?.()
+		const wasBuffering = typeof ev.isBuffering === 'function' ? ev.isBuffering() : false
+		if (wasBuffering) {
+			await upsertMessage(msg, 'notify')
+			return
+		}
+
+		ev.buffer()
+		try {
+			await upsertMessage(msg, 'notify')
+		} finally {
+			ev.flush()
+		}
+	}
+
+	const deliverDecryptedMessage = async (
+		msg: WAMessage,
+		isOffline: boolean,
+		historyMsg: proto.Message.IHistorySyncNotification | undefined,
+		histSyncReceiptJid: string | undefined
+	) => {
+		if (
+			historyMsg &&
+			typeof config.awaitHistorySyncBackpressure === 'function' &&
+			Boolean(config.shouldSyncHistoryMessage?.(historyMsg))
+		) {
+			ev.flushIfIdle?.()
+			try {
+				await config.awaitHistorySyncBackpressure(historyMsg)
+			} catch (err) {
+				logger.warn({ err, key: msg.key }, 'history sync backpressure hook failed; continuing')
+			}
+		}
+
+		await upsertReceivedMessage(msg, isOffline)
+
+		if (histSyncReceiptJid) {
+			await sendReceipt(histSyncReceiptJid, undefined, [msg.key.id!], 'hist_sync')
+		}
+	}
+
 	/// processes a node with the given function
 	/// and adds the task to the existing buffer if we're buffering events
 	const processNodeWithBuffer = async <T>(
@@ -2273,7 +2336,10 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 		if (
 			(ignoreJid && ignoreJid !== S_WHATSAPP_NET && shouldIgnoreJid(ignoreJid)) ||
-			(type === 'message' && node.attrs.recipient && node.attrs.recipient !== S_WHATSAPP_NET && shouldIgnoreJid(node.attrs.recipient))
+			(type === 'message' &&
+				node.attrs.recipient &&
+				node.attrs.recipient !== S_WHATSAPP_NET &&
+				shouldIgnoreJid(node.attrs.recipient))
 		) {
 			await sendMessageAck(node)
 			return
@@ -2283,6 +2349,11 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 		if (isOffline) {
 			offlineNodeProcessor.enqueue(type, node)
+		} else if (type === 'message') {
+			// Run handleMessage outside processNodeWithBuffer so awaiting history-sync
+			// backpressure (or Signal decrypt/retry) never holds ev.buffer() open across
+			// unrelated real-time chats; upsertReceivedMessage buffers around upsertMessage.
+			await exec(node).catch(err => reportUnexpectedError(err, identifier))
 		} else {
 			await processNodeWithBuffer(node, identifier, exec)
 		}

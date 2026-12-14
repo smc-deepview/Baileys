@@ -21,6 +21,7 @@ import {
 } from '../Types/LabelAssociation'
 import { type BinaryNode, getBinaryNodeChild, getBinaryNodeChildren, isJidGroup, jidNormalizedUser } from '../WABinary'
 import { aesDecrypt, aesEncrypt, hmacSign } from './crypto'
+import type { BufferedEventDataWithFlushedHistory } from './event-buffer'
 import { toNumber } from './generics'
 import type { ILogger } from './logger'
 import { LT_HASH_ANTI_TAMPERING } from './lt-hash'
@@ -1067,6 +1068,12 @@ export const processSyncAction = (
 					const chat = data.historySets.chats[id] || data.chatUpserts[id]
 					if (chat) {
 						return msgRange ? isValidPatchBasedOnMessageRange(chat, msgRange) : true
+					}
+
+					const flushedChats = (data as BufferedEventDataWithFlushedHistory).flushedHistoryChatTimestamps
+					if (flushedChats?.has(id)) {
+						const flushedChat: Chat = { id, lastMessageRecvTimestamp: flushedChats.get(id) }
+						return msgRange ? isValidPatchBasedOnMessageRange(flushedChat, msgRange) : true
 					}
 				}
 			: undefined

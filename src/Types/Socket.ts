@@ -73,6 +73,8 @@ export type SocketConfig = {
 	auth: AuthenticationState
 	/** manage history processing with this control; by default will sync up everything */
 	shouldSyncHistoryMessage: (msg: proto.Message.IHistorySyncNotification) => boolean
+	/** optional async backpressure hook awaited before downloading/upserting a history sync notification */
+	awaitHistorySyncBackpressure?: (historyMsg: proto.Message.IHistorySyncNotification) => Promise<void>
 	/** transaction capability options for SignalKeyStore */
 	transactionOpts: TransactionCapabilityOptions
 	/** marks the client as online whenever the socket successfully connects */

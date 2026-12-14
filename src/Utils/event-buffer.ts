@@ -60,26 +60,49 @@ type BaileysBufferableEventEmitter = BaileysEventEmitter & {
 	 * @returns returns true if the flush actually happened, otherwise false
 	 */
 	flush(): boolean
+	/** flushes only when no active buffer() / createBufferedFunction scope remains (bufferCount === 0) */
+	flushIfIdle(): boolean
 	/** is there an ongoing buffer */
 	isBuffering(): boolean
 	/** destroy the event buffer, clearing all resources */
 	destroy(): void
 }
 
+export const MAX_BUFFERED_HISTORY_MESSAGES = 5_000
+export const MAX_HISTORY_CACHE_SIZE = 10_000
+
+export type EventBufferOptions = {
+	maxBufferedHistoryMessages?: number
+	maxHistoryCacheSize?: number
+}
+
+export type BufferedEventDataWithFlushedHistory = BufferedEventData & {
+	flushedHistoryChatTimestamps?: Map<string, number | undefined>
+}
+
 /**
  * The event buffer logically consolidates different events into a single event
  * making the data processing more efficient.
  */
-export const makeEventBuffer = (logger: ILogger): BaileysBufferableEventEmitter => {
+export const makeEventBuffer = (logger: ILogger, options?: EventBufferOptions): BaileysBufferableEventEmitter => {
 	const ev = new EventEmitter()
 	const historyCache = new Set<string>()
+	const flushedHistoryChatTimestamps = new Map<string, number | undefined>()
 
-	let data = makeBufferData()
+	let data = makeBufferData(flushedHistoryChatTimestamps)
+	let historyMessageCount = 0
 	let isBuffering = false
 	let bufferTimeout: NodeJS.Timeout | null = null
 	let flushPendingTimeout: NodeJS.Timeout | null = null // Add a specific timer for the debounced flush to prevent leak
 	let bufferCount = 0
-	const MAX_HISTORY_CACHE_SIZE = 10000 // Limit the history cache size to prevent memory bloat
+	const maxBufferedHistoryMessages =
+		options?.maxBufferedHistoryMessages && options.maxBufferedHistoryMessages > 0
+			? options.maxBufferedHistoryMessages
+			: MAX_BUFFERED_HISTORY_MESSAGES
+	const maxHistoryCacheSize =
+		options?.maxHistoryCacheSize && options.maxHistoryCacheSize > 0
+			? options.maxHistoryCacheSize
+			: MAX_HISTORY_CACHE_SIZE
 	const BUFFER_TIMEOUT_MS = 30000 // 30 seconds
 
 	// take the generic event and fire it as a baileys event
@@ -111,6 +134,128 @@ export const makeEventBuffer = (logger: ILogger): BaileysBufferableEventEmitter 
 		bufferCount++
 	}
 
+	function flushHistorySets() {
+		if (data.historySets.empty) {
+			return
+		}
+
+		if (isBuffering) {
+			recordFlushedHistoryChats(data.historySets.chats, flushedHistoryChatTimestamps)
+		}
+
+		if (historyCache.size > maxHistoryCacheSize) {
+			logger.debug({ cacheSize: historyCache.size }, 'Clearing history cache')
+			historyCache.clear()
+		}
+
+		const payload = buildHistorySetEvent(data.historySets)
+		data.historySets = makeEmptyHistorySets()
+		historyMessageCount = 0
+
+		ev.emit('event', { 'messaging-history.set': payload })
+	}
+
+	function emitUnbufferedHistorySlice(
+		eventData: BaileysEventMap['messaging-history.set'],
+		messages: WAMessage[],
+		collections?: ReturnType<typeof prepareUnbufferedHistoryCollections>
+	) {
+		if (historyCache.size > maxHistoryCacheSize) {
+			logger.debug({ cacheSize: historyCache.size }, 'Clearing history cache')
+			historyCache.clear()
+		}
+
+		return ev.emit('event', {
+			'messaging-history.set': {
+				...eventData,
+				chats: collections ? collections.chats : [],
+				contacts: collections ? collections.contacts : [],
+				pastParticipants: collections ? collections.pastParticipants : undefined,
+				lidPnMappings: collections ? collections.lidPnMappings : undefined,
+				messages
+			}
+		})
+	}
+
+	function emitUnbufferedHistorySet(
+		eventData: BaileysEventMap['messaging-history.set'],
+		includeCollections = true
+	): boolean {
+		const firstCollections = includeCollections
+			? prepareUnbufferedHistoryCollections(eventData, historyCache)
+			: undefined
+		let pendingCollections = firstCollections
+		let chunkMessages: WAMessage[] = []
+		let didEmit = false
+		const messages = eventData.messages
+
+		for (let i = 0; i < messages.length; i++) {
+			const message = messages[i]!
+			const key = stringifyMessageKey(message.key)
+			if (historyCache.has(key)) {
+				continue
+			}
+
+			historyCache.add(key)
+			chunkMessages.push(message)
+			if (chunkMessages.length >= maxBufferedHistoryMessages) {
+				const slice = chunkMessages
+				chunkMessages = []
+				didEmit = emitUnbufferedHistorySlice(eventData, slice, pendingCollections) || didEmit
+				pendingCollections = undefined
+				if (isBuffering && i + 1 < messages.length) {
+					appendHistorySet(makeHistoryTailPayload(eventData, messages.slice(i + 1)))
+					return true
+				}
+			}
+		}
+
+		if (
+			chunkMessages.length > 0 ||
+			(!didEmit && hasUnbufferedInitialContent(includeCollections, messages, firstCollections))
+		) {
+			didEmit = emitUnbufferedHistorySlice(eventData, chunkMessages, pendingCollections) || didEmit
+		}
+
+		return didEmit
+	}
+
+	function appendHistorySet(eventData: BaileysEventMap['messaging-history.set']) {
+		applyHistorySetMetadata(data.historySets, eventData)
+		appendHistoryChats(data, historyCache, eventData.chats, logger)
+		appendHistoryContacts(data.historySets, historyCache, eventData.contacts)
+		if (eventData.pastParticipants?.length) {
+			data.historySets.pastParticipants = mergeHistoryPastParticipants(
+				data.historySets.pastParticipants,
+				eventData.pastParticipants
+			)
+		}
+
+		const messages = eventData.messages
+		for (let i = 0; i < messages.length; i++) {
+			if (!isBuffering) {
+				emitUnbufferedHistorySet(makeHistoryTailPayload(eventData, messages.slice(i)), false)
+				return
+			}
+
+			const message = messages[i]!
+			const key = stringifyMessageKey(message.key)
+			if (!data.historySets.messages[key] && !historyCache.has(key)) {
+				if (data.historySets.empty) {
+					applyHistorySetMetadata(data.historySets, eventData)
+				}
+
+				data.historySets.messages[key] = message
+				historyCache.add(key)
+				historyMessageCount++
+
+				if (historyMessageCount >= maxBufferedHistoryMessages) {
+					flushHistorySets()
+				}
+			}
+		}
+	}
+
 	function flush() {
 		if (!isBuffering) {
 			return false
@@ -132,12 +277,12 @@ export const makeEventBuffer = (logger: ILogger): BaileysBufferableEventEmitter 
 		}
 
 		// Clear history cache if it exceeds the max size
-		if (historyCache.size > MAX_HISTORY_CACHE_SIZE) {
+		if (historyCache.size > maxHistoryCacheSize) {
 			logger.debug({ cacheSize: historyCache.size }, 'Clearing history cache')
 			historyCache.clear()
 		}
 
-		const newData = makeBufferData()
+		const newData = makeBufferData(flushedHistoryChatTimestamps)
 		const chatUpdates = Object.values(data.chatUpdates)
 		let conditionalChatUpdatesLeft = 0
 		for (const update of chatUpdates) {
@@ -149,11 +294,13 @@ export const makeEventBuffer = (logger: ILogger): BaileysBufferableEventEmitter 
 		}
 
 		const consolidatedData = consolidateEvents(data)
+		flushedHistoryChatTimestamps.clear()
+		historyMessageCount = 0
+		data = newData
+
 		if (Object.keys(consolidatedData).length) {
 			ev.emit('event', consolidatedData)
 		}
-
-		data = newData
 
 		logger.trace({ conditionalChatUpdatesLeft }, 'released buffered events')
 
@@ -194,8 +341,18 @@ export const makeEventBuffer = (logger: ILogger): BaileysBufferableEventEmitter 
 				}
 			}
 
+			if (event === 'messaging-history.set') {
+				const historyEvent = evData as BaileysEventMap['messaging-history.set']
+				if (isBuffering) {
+					appendHistorySet(historyEvent)
+					return true
+				}
+
+				return emitUnbufferedHistorySet(historyEvent, true)
+			}
+
 			if (isBuffering && BUFFERABLE_EVENT_SET.has(event)) {
-				append(data, historyCache, event as BufferableEvent, evData, logger)
+				append(data, historyCache, event as Exclude<BufferableEvent, 'messaging-history.set'>, evData, logger)
 				return true
 			}
 
@@ -206,6 +363,9 @@ export const makeEventBuffer = (logger: ILogger): BaileysBufferableEventEmitter 
 		},
 		buffer,
 		flush,
+		flushIfIdle() {
+			return isBuffering && bufferCount === 0 ? flush() : false
+		},
 		createBufferedFunction(work) {
 			return async (...args) => {
 				buffer()
@@ -249,10 +409,12 @@ export const makeEventBuffer = (logger: ILogger): BaileysBufferableEventEmitter 
 				flushPendingTimeout = null
 			}
 
-			// Clear history cache
+			// Clear history cache and flushed chat timestamps
 			historyCache.clear()
+			flushedHistoryChatTimestamps.clear()
+			historyMessageCount = 0
 			// Reset buffer data
-			data = makeBufferData()
+			data = makeBufferData(flushedHistoryChatTimestamps)
 			isBuffering = false
 			bufferCount = 0
 			// Remove all listeners
@@ -262,15 +424,20 @@ export const makeEventBuffer = (logger: ILogger): BaileysBufferableEventEmitter 
 	}
 }
 
-const makeBufferData = (): BufferedEventData => {
+const makeEmptyHistorySets = (): BufferedEventData['historySets'] => ({
+	chats: {},
+	messages: {},
+	contacts: {},
+	isLatest: false,
+	empty: true
+})
+
+const makeBufferData = (
+	flushedHistoryChatTimestamps?: Map<string, number | undefined>
+): BufferedEventDataWithFlushedHistory => {
 	return {
-		historySets: {
-			chats: {},
-			messages: {},
-			contacts: {},
-			isLatest: false,
-			empty: true
-		},
+		historySets: makeEmptyHistorySets(),
+		flushedHistoryChatTimestamps,
 		chatUpserts: {},
 		chatUpdates: {},
 		chatDeletes: new Set(),
@@ -285,8 +452,227 @@ const makeBufferData = (): BufferedEventData => {
 	}
 }
 
-function append<E extends BufferableEvent>(
-	data: BufferedEventData,
+function recordFlushedHistoryChats(
+	chats: { [jid: string]: Chat },
+	flushedHistoryChatTimestamps: Map<string, number | undefined>
+) {
+	for (const [id, chat] of Object.entries(chats)) {
+		if (!id) {
+			continue
+		}
+
+		const ts = chat.lastMessageRecvTimestamp
+		if (!flushedHistoryChatTimestamps.has(id) || ts !== undefined) {
+			flushedHistoryChatTimestamps.set(id, ts)
+		}
+	}
+}
+
+function buildHistorySetEvent(historySets: BufferedEventData['historySets']): BaileysEventMap['messaging-history.set'] {
+	return {
+		chats: Object.values(historySets.chats),
+		messages: Object.values(historySets.messages),
+		contacts: Object.values(historySets.contacts),
+		pastParticipants: historySets.pastParticipants,
+		syncType: historySets.syncType,
+		progress: historySets.progress,
+		isLatest: historySets.isLatest,
+		chunkOrder: historySets.chunkOrder,
+		peerDataRequestSessionId: historySets.peerDataRequestSessionId
+	}
+}
+
+function makeHistoryTailPayload(
+	eventData: BaileysEventMap['messaging-history.set'],
+	messages: WAMessage[]
+): BaileysEventMap['messaging-history.set'] {
+	return {
+		...eventData,
+		chats: [],
+		contacts: [],
+		pastParticipants: undefined,
+		lidPnMappings: undefined,
+		messages
+	}
+}
+
+function prepareUnbufferedHistoryCollections(
+	eventData: BaileysEventMap['messaging-history.set'],
+	historyCache: Set<string>
+) {
+	const tempSets = makeEmptyHistorySets()
+	for (const chat of eventData.chats) {
+		const id = chat.id || ''
+		const existingChat = tempSets.chats[id]
+		if (existingChat) {
+			existingChat.endOfHistoryTransferType = chat.endOfHistoryTransferType
+		} else if (!historyCache.has(id)) {
+			tempSets.chats[id] = chat
+			historyCache.add(id)
+		}
+	}
+
+	appendHistoryContacts(tempSets, historyCache, eventData.contacts)
+	const pastParticipants = eventData.pastParticipants?.length
+		? mergeHistoryPastParticipants(undefined, eventData.pastParticipants)
+		: eventData.pastParticipants
+	return {
+		chats: Object.values(tempSets.chats),
+		contacts: Object.values(tempSets.contacts),
+		pastParticipants,
+		lidPnMappings: eventData.lidPnMappings
+	}
+}
+
+function hasUnbufferedInitialContent(
+	includeCollections: boolean,
+	messages: WAMessage[],
+	collections?: ReturnType<typeof prepareUnbufferedHistoryCollections>
+): boolean {
+	if (!includeCollections) {
+		return false
+	}
+
+	return (
+		messages.length === 0 ||
+		Boolean(
+			collections?.chats.length ||
+				collections?.contacts.length ||
+				collections?.pastParticipants?.length ||
+				collections?.lidPnMappings?.length
+		)
+	)
+}
+
+function applyHistorySetMetadata(
+	historySets: BufferedEventData['historySets'],
+	eventData: BaileysEventMap['messaging-history.set']
+) {
+	historySets.empty = false
+	historySets.syncType = eventData.syncType ?? undefined
+	historySets.progress = eventData.progress
+	historySets.chunkOrder = eventData.chunkOrder
+	historySets.peerDataRequestSessionId = eventData.peerDataRequestSessionId ?? undefined
+	historySets.isLatest = Boolean(eventData.isLatest || historySets.isLatest)
+}
+
+function appendHistoryChats(
+	data: BufferedEventDataWithFlushedHistory,
+	historyCache: Set<string>,
+	chats: Chat[],
+	logger: ILogger
+) {
+	for (const chat of chats) {
+		const id = chat.id || ''
+		const existingChat = data.historySets.chats[id]
+		if (existingChat) {
+			existingChat.endOfHistoryTransferType = chat.endOfHistoryTransferType
+		}
+
+		if (!existingChat && !historyCache.has(id)) {
+			data.historySets.chats[id] = chat
+			historyCache.add(id)
+			absorbChatUpdate(data, chat, logger)
+		}
+	}
+}
+
+function appendHistoryContacts(
+	historySets: BufferedEventData['historySets'],
+	historyCache: Set<string>,
+	contacts: Contact[]
+) {
+	for (const contact of contacts) {
+		const existingContact = historySets.contacts[contact.id]
+		if (existingContact) {
+			Object.assign(existingContact, trimUndefined(contact))
+		} else {
+			const historyContactId = `c:${contact.id}`
+			const hasAnyName = contact.notify || contact.name || contact.verifiedName
+			if (!historyCache.has(historyContactId) || hasAnyName) {
+				historySets.contacts[contact.id] = contact
+				historyCache.add(historyContactId)
+			}
+		}
+	}
+}
+
+function mergeHistoryPastParticipants(
+	existingEntries: proto.IPastParticipants[] | undefined,
+	incomingEntries: proto.IPastParticipants[]
+): proto.IPastParticipants[] {
+	const merged = new Map<string, proto.IPastParticipants>()
+	const sigOf = (p: proto.IPastParticipant) => `${p.userJid || ''}:${p.leaveTs || ''}:${p.leaveReason || ''}`
+	const ingest = (entry: proto.IPastParticipants) => {
+		const key = entry.groupJid ?? JSON.stringify(entry)
+		const existing = merged.get(key)
+		if (!existing) {
+			merged.set(key, { ...entry, pastParticipants: [...(entry.pastParticipants || [])] })
+			return
+		}
+
+		const seen = new Set((existing.pastParticipants || []).map(sigOf))
+		for (const p of entry.pastParticipants || []) {
+			const sig = sigOf(p)
+			if (!seen.has(sig)) {
+				existing.pastParticipants!.push(p)
+				seen.add(sig)
+			}
+		}
+	}
+
+	for (const entry of existingEntries || []) ingest(entry)
+	for (const entry of incomingEntries) ingest(entry)
+
+	return [...merged.values()]
+}
+
+function evaluateChatUpdateConditional(update: ChatUpdate, data: BufferedEventDataWithFlushedHistory) {
+	if (!update.conditional) {
+		return true
+	}
+
+	const directResult = update.conditional(data)
+	const chatId = update.id
+	if (directResult !== undefined || !chatId || !data.flushedHistoryChatTimestamps?.has(chatId)) {
+		return directResult
+	}
+
+	const flushedChat: Chat = {
+		id: chatId,
+		lastMessageRecvTimestamp: data.flushedHistoryChatTimestamps.get(chatId)
+	}
+	return update.conditional({
+		...data,
+		historySets: {
+			...data.historySets,
+			chats: {
+				...data.historySets.chats,
+				[chatId]: flushedChat
+			}
+		}
+	})
+}
+
+function absorbChatUpdate(data: BufferedEventDataWithFlushedHistory, existing: Chat, logger: ILogger) {
+	const chatId = existing.id || ''
+	const update = data.chatUpdates[chatId]
+	if (update) {
+		const conditionMatches = evaluateChatUpdateConditional(update, data)
+		if (conditionMatches) {
+			delete update.conditional
+			logger.debug({ chatId }, 'absorbed chat update in existing chat')
+			Object.assign(existing, concatChats(update as Chat, existing))
+			delete data.chatUpdates[chatId]
+		} else if (conditionMatches === false) {
+			logger.debug({ chatId }, 'chat update condition fail, removing')
+			delete data.chatUpdates[chatId]
+		}
+	}
+}
+
+function append<E extends Exclude<BufferableEvent, 'messaging-history.set'>>(
+	data: BufferedEventDataWithFlushedHistory,
 	historyCache: Set<string>,
 	event: E,
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -294,80 +680,6 @@ function append<E extends BufferableEvent>(
 	logger: ILogger
 ) {
 	switch (event) {
-		case 'messaging-history.set':
-			for (const chat of eventData.chats as Chat[]) {
-				const id = chat.id || ''
-				const existingChat = data.historySets.chats[id]
-				if (existingChat) {
-					existingChat.endOfHistoryTransferType = chat.endOfHistoryTransferType
-				}
-
-				if (!existingChat && !historyCache.has(id)) {
-					data.historySets.chats[id] = chat
-					historyCache.add(id)
-
-					absorbingChatUpdate(chat)
-				}
-			}
-
-			for (const contact of eventData.contacts as Contact[]) {
-				const existingContact = data.historySets.contacts[contact.id]
-				if (existingContact) {
-					Object.assign(existingContact, trimUndefined(contact))
-				} else {
-					const historyContactId = `c:${contact.id}`
-					const hasAnyName = contact.notify || contact.name || contact.verifiedName
-					if (!historyCache.has(historyContactId) || hasAnyName) {
-						data.historySets.contacts[contact.id] = contact
-						historyCache.add(historyContactId)
-					}
-				}
-			}
-
-			for (const message of eventData.messages as WAMessage[]) {
-				const key = stringifyMessageKey(message.key)
-				const existingMsg = data.historySets.messages[key]
-				if (!existingMsg && !historyCache.has(key)) {
-					data.historySets.messages[key] = message
-					historyCache.add(key)
-				}
-			}
-
-			data.historySets.empty = false
-			data.historySets.syncType = eventData.syncType
-			if (eventData.pastParticipants?.length) {
-				const merged = new Map<string, proto.IPastParticipants>()
-				const sigOf = (p: proto.IPastParticipant) => `${p.userJid || ''}:${p.leaveTs || ''}:${p.leaveReason || ''}`
-				const ingest = (entry: proto.IPastParticipants) => {
-					const key = entry.groupJid ?? JSON.stringify(entry)
-					const existing = merged.get(key)
-					if (!existing) {
-						merged.set(key, { ...entry, pastParticipants: [...(entry.pastParticipants || [])] })
-						return
-					}
-
-					const seen = new Set((existing.pastParticipants || []).map(sigOf))
-					for (const p of entry.pastParticipants || []) {
-						const sig = sigOf(p)
-						if (!seen.has(sig)) {
-							existing.pastParticipants!.push(p)
-							seen.add(sig)
-						}
-					}
-				}
-
-				for (const entry of data.historySets.pastParticipants || []) ingest(entry)
-				for (const entry of eventData.pastParticipants) ingest(entry)
-
-				data.historySets.pastParticipants = [...merged.values()]
-			}
-
-			data.historySets.progress = eventData.progress
-			data.historySets.chunkOrder = eventData.chunkOrder
-			data.historySets.peerDataRequestSessionId = eventData.peerDataRequestSessionId
-			data.historySets.isLatest = eventData.isLatest || data.historySets.isLatest
-
-			break
 		case 'chats.upsert':
 			for (const chat of eventData as Chat[]) {
 				const id = chat.id || ''
@@ -386,7 +698,7 @@ function append<E extends BufferableEvent>(
 					data.chatUpserts[id] = upsert
 				}
 
-				absorbingChatUpdate(upsert)
+				absorbChatUpdate(data, upsert, logger)
 
 				if (data.chatDeletes.has(id)) {
 					data.chatDeletes.delete(id)
@@ -397,7 +709,7 @@ function append<E extends BufferableEvent>(
 		case 'chats.update':
 			for (const update of eventData as ChatUpdate[]) {
 				const chatId = update.id!
-				const conditionMatches = update.conditional ? update.conditional(data) : true
+				const conditionMatches = evaluateChatUpdateConditional(update, data)
 				if (conditionMatches) {
 					delete update.conditional
 
@@ -442,6 +754,8 @@ function append<E extends BufferableEvent>(
 				if (data.historySets.chats[chatId]) {
 					delete data.historySets.chats[chatId]
 				}
+
+				data.flushedHistoryChatTimestamps?.delete(chatId)
 			}
 
 			break
@@ -605,23 +919,6 @@ function append<E extends BufferableEvent>(
 			throw new Error(`"${event}" cannot be buffered`)
 	}
 
-	function absorbingChatUpdate(existing: Chat) {
-		const chatId = existing.id || ''
-		const update = data.chatUpdates[chatId]
-		if (update) {
-			const conditionMatches = update.conditional ? update.conditional(data) : true
-			if (conditionMatches) {
-				delete update.conditional
-				logger.debug({ chatId }, 'absorbed chat update in existing chat')
-				Object.assign(existing, concatChats(update as Chat, existing))
-				delete data.chatUpdates[chatId]
-			} else if (conditionMatches === false) {
-				logger.debug({ chatId }, 'chat update condition fail, removing')
-				delete data.chatUpdates[chatId]
-			}
-		}
-	}
-
 	function decrementChatReadCounterIfMsgDidUnread(message: WAMessage) {
 		// decrement chat unread counter
 		// if the message has already been marked read by us
@@ -646,17 +943,7 @@ function consolidateEvents(data: BufferedEventData) {
 	const map: BaileysEventData = {}
 
 	if (!data.historySets.empty) {
-		map['messaging-history.set'] = {
-			chats: Object.values(data.historySets.chats),
-			messages: Object.values(data.historySets.messages),
-			contacts: Object.values(data.historySets.contacts),
-			pastParticipants: data.historySets.pastParticipants,
-			syncType: data.historySets.syncType,
-			progress: data.historySets.progress,
-			isLatest: data.historySets.isLatest,
-			chunkOrder: data.historySets.chunkOrder,
-			peerDataRequestSessionId: data.historySets.peerDataRequestSessionId
-		}
+		map['messaging-history.set'] = buildHistorySetEvent(data.historySets)
 	}
 
 	const chatUpsertList = Object.values(data.chatUpserts)
