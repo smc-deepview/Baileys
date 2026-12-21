@@ -76,6 +76,42 @@ export const buildProfilePictureQueryContent = (
 	return [picture]
 }
 
+/** Cooldown (1h) before retrying a syncd collection parked on a missing app-state-sync-key. */
+export const BLOCKED_COLLECTION_COOLDOWN_MS = 60 * 60 * 1000
+/** Minimum interval (15m) between peer APP_STATE_SYNC_KEY_REQUEST messages for the same keyId. */
+export const APP_STATE_KEY_REQUEST_COOLDOWN_MS = 15 * 60 * 1000
+/** Bounded per-socket LRU capacity for rate-limiting missing app-state-sync-key peer requests. */
+export const MAX_TRACKED_APP_STATE_KEY_REQUESTS = 256
+
+export type BlockedAppStateCollection = {
+	blockedUntil: number
+	missingKeyIds: Set<string>
+}
+
+export type AppStateSyncKeyRequester = (keyIds: string[]) => Promise<string | undefined>
+
+const MISSING_KEY_ID_REGEX = /key\s*\(?["']([A-Za-z0-9+/=_-]+)["']\)?/i
+
+export const extractMissingAppStateKeyId = (error: unknown, trackedKeyId?: string): string | undefined => {
+	if (trackedKeyId) {
+		return trackedKeyId
+	}
+
+	if (typeof error === 'object' && error !== null) {
+		const dataKeyId = (error as { data?: { keyId?: unknown } }).data?.keyId
+		if (typeof dataKeyId === 'string' && dataKeyId.length > 0) {
+			return dataKeyId
+		}
+
+		const message = (error as { message?: unknown }).message
+		if (typeof message === 'string') {
+			return MISSING_KEY_ID_REGEX.exec(message)?.[1]
+		}
+	}
+
+	return undefined
+}
+
 export const makeChatsSocket = (config: SocketConfig) => {
 	const {
 		logger,
@@ -139,9 +175,65 @@ export const makeChatsSocket = (config: SocketConfig) => {
 	}
 	let historySyncPausedTimeout: NodeJS.Timeout | undefined
 
-	// Collections blocked on missing app state sync keys (mirrors WA Web's "Blocked" state).
-	// When a key arrives via APP_STATE_SYNC_KEY_SHARE, these are re-synced.
-	const blockedCollections = new Set<WAPatchName>()
+	// Collections blocked on missing app state sync keys (mirrors WA Web's "Blocked" state)
+	// with a bounded cooldown to stop runaway server_sync full-snapshot loops.
+	// Immediately unblocked when a matching key arrives via APP_STATE_SYNC_KEY_SHARE.
+	const blockedCollections = new Map<WAPatchName, BlockedAppStateCollection>()
+	const requestedAppStateSyncKeys = new SimpleTTLLRUCache<boolean>({
+		max: MAX_TRACKED_APP_STATE_KEY_REQUESTS,
+		ttlMs: APP_STATE_KEY_REQUEST_COOLDOWN_MS
+	})
+	let appStateSyncKeyRequester: AppStateSyncKeyRequester | undefined
+
+	const registerAppStateSyncKeyRequester = (requester: AppStateSyncKeyRequester) => {
+		appStateSyncKeyRequester = requester
+	}
+
+	const isAppStateCollectionBlocked = (name: WAPatchName): boolean => {
+		const entry = blockedCollections.get(name)
+		if (!entry) {
+			return false
+		}
+
+		if (Date.now() >= entry.blockedUntil) {
+			blockedCollections.delete(name)
+			return false
+		}
+
+		return true
+	}
+
+	const requestAppStateSyncKeys = async (keyIds: readonly string[]): Promise<string | undefined> => {
+		if (!appStateSyncKeyRequester || !authState.creds.me?.id) {
+			return undefined
+		}
+
+		const freshKeyIds: string[] = []
+		const seen = new Set<string>()
+		for (const id of keyIds) {
+			if (!id || seen.has(id) || requestedAppStateSyncKeys.has(id)) {
+				continue
+			}
+
+			if (Buffer.from(id, 'base64').byteLength === 0) {
+				continue
+			}
+
+			seen.add(id)
+			freshKeyIds.push(id)
+		}
+
+		if (freshKeyIds.length === 0) {
+			logger.debug({ keyIds }, 'app state sync key request suppressed by cooldown')
+			return undefined
+		}
+
+		for (const id of freshKeyIds) {
+			requestedAppStateSyncKeys.set(id, true)
+		}
+
+		return appStateSyncKeyRequester(freshKeyIds)
+	}
 
 	const placeholderResendCache: CacheStore =
 		config.placeholderResendCache ||
@@ -561,193 +653,311 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		}
 	}
 
-	const resyncAppState = ev.createBufferedFunction(
+	type DecodedSyncdCollection = Awaited<ReturnType<typeof extractSyncdPatches>>[WAPatchName]
+
+	type CollectionSyncFailureContext = {
+		name: WAPatchName
+		error: unknown
+		version: number
+		trackedMissingKeyId: string | undefined
+		attemptsMap: { [T in WAPatchName]?: number }
+		missingKeysByCollection: Map<WAPatchName, Set<string>>
+		forceSnapshotCollections: Set<WAPatchName>
+		collectionsToHandle: Set<WAPatchName>
+	}
+
+	const filterSyncableCollections = (collections: readonly WAPatchName[], isInitialSync: boolean): WAPatchName[] => {
+		if (isInitialSync) {
+			for (const name of collections) {
+				blockedCollections.delete(name)
+			}
+
+			return [...collections]
+		}
+
+		const active: WAPatchName[] = []
+		for (const name of collections) {
+			if (isAppStateCollectionBlocked(name)) {
+				const entry = blockedCollections.get(name)
+				logger.debug(
+					{
+						name,
+						blockedUntil: entry?.blockedUntil,
+						missingKeyIds: entry ? [...entry.missingKeyIds] : []
+					},
+					'skipping resync for blocked app state collection within cooldown'
+				)
+				continue
+			}
+
+			active.push(name)
+		}
+
+		return active
+	}
+
+	const prepareCollectionSyncNodes = async (
+		collectionsToHandle: Set<WAPatchName>,
+		forceSnapshotCollections: Set<WAPatchName>,
+		initialVersionMap: { [T in WAPatchName]?: number },
+		states: { [T in WAPatchName]: LTHashState }
+	): Promise<BinaryNode[]> => {
+		const nodes: BinaryNode[] = []
+		for (const name of collectionsToHandle) {
+			const result = await authState.keys.get('app-state-sync-version', [name])
+			let state = result[name]
+			if (state) {
+				state = ensureLTHashStateVersion(state)
+				if (typeof initialVersionMap[name] === 'undefined') {
+					initialVersionMap[name] = state.version
+				}
+			} else {
+				state = newLTHashState()
+			}
+
+			states[name] = state
+			const shouldForceSnapshot = forceSnapshotCollections.delete(name)
+			logger.info(`resyncing ${name} from v${state.version}${shouldForceSnapshot ? ' (forcing snapshot)' : ''}`)
+			nodes.push({
+				tag: 'collection',
+				attrs: {
+					name,
+					version: state.version.toString(),
+					// return snapshot if syncing from scratch or forcing after a failed attempt
+					return_snapshot: (shouldForceSnapshot || !state.version).toString()
+				}
+			})
+		}
+
+		return nodes
+	}
+
+	const applyDecodedCollection = async (
+		name: WAPatchName,
+		decodedCollection: DecodedSyncdCollection,
+		states: { [T in WAPatchName]: LTHashState },
+		initialVersionMap: { [T in WAPatchName]?: number },
+		getCachedKey: (keyId: string) => Promise<proto.Message.IAppStateSyncKeyData | null | undefined>,
+		assignMutations: (source: ChatMutationMap, fromSnapshot: boolean) => void,
+		collectionsToHandle: Set<WAPatchName>
+	) => {
+		const { patches, hasMorePatches, snapshot } = decodedCollection
+		if (snapshot) {
+			const { state: newState, mutationMap } = await decodeSyncdSnapshot(
+				name,
+				snapshot,
+				getCachedKey,
+				initialVersionMap[name],
+				appStateMacVerification.snapshot,
+				logger
+			)
+			states[name] = newState
+			assignMutations(mutationMap, true)
+			logger.info(`restored state of ${name} from snapshot to v${newState.version} with mutations`)
+			await authState.keys.set({ 'app-state-sync-version': { [name]: newState } })
+		}
+
+		if (patches.length) {
+			const { state: newState, mutationMap } = await decodePatches(
+				name,
+				patches,
+				states[name],
+				getCachedKey,
+				config.options,
+				initialVersionMap[name],
+				logger,
+				appStateMacVerification.patch,
+				getMediaHost()
+			)
+			await authState.keys.set({ 'app-state-sync-version': { [name]: newState } })
+			logger.info(`synced ${name} to v${newState.version}`)
+			initialVersionMap[name] = newState.version
+			assignMutations(mutationMap, false)
+		}
+
+		if (hasMorePatches) {
+			logger.info(`${name} has more patches...`)
+		} else {
+			collectionsToHandle.delete(name)
+		}
+	}
+
+	const parkBlockedCollection = (name: WAPatchName, missingKeyIds: Set<string>) => {
+		blockedCollections.set(name, {
+			blockedUntil: Date.now() + BLOCKED_COLLECTION_COOLDOWN_MS,
+			missingKeyIds: new Set(missingKeyIds)
+		})
+		if (missingKeyIds.size > 0) {
+			requestAppStateSyncKeys([...missingKeyIds]).catch(err => {
+				logger.warn({ err, name, keyIds: [...missingKeyIds] }, 'failed to request missing app state sync keys')
+			})
+		}
+	}
+
+	const handleCollectionSyncFailure = (ctx: CollectionSyncFailureContext) => {
+		const { name, error, version, trackedMissingKeyId, attemptsMap, missingKeysByCollection } = ctx
+		const attempt = (attemptsMap[name] || 0) + 1
+		attemptsMap[name] = attempt
+		const errObj = error as { output?: { statusCode?: number }; name?: string; stack?: string } | undefined
+		const missingKeyId = isMissingKeyError(error) ? extractMissingAppStateKeyId(error, trackedMissingKeyId) : undefined
+		if (missingKeyId) {
+			const set = missingKeysByCollection.get(name) ?? new Set<string>()
+			set.add(missingKeyId)
+			missingKeysByCollection.set(name, set)
+		}
+
+		const logData = {
+			name,
+			attempt,
+			version,
+			missingKeyId,
+			statusCode: errObj?.output?.statusCode,
+			errorType: errObj?.name,
+			error: errObj?.stack
+		}
+		if (isMissingKeyError(error) && attempt >= MAX_SYNC_ATTEMPTS) {
+			const missingKeyIds = missingKeysByCollection.get(name) ?? new Set<string>()
+			logger.warn(
+				{ ...logData, missingKeyIds: [...missingKeyIds], cooldownMs: BLOCKED_COLLECTION_COOLDOWN_MS },
+				`${name} blocked on missing key from v${version}, parking after ${attempt} attempts`
+			)
+			parkBlockedCollection(name, missingKeyIds)
+			ctx.collectionsToHandle.delete(name)
+			return
+		}
+
+		if (isMissingKeyError(error)) {
+			logger.info(logData, `${name} blocked on missing key from v${version}, retrying with snapshot`)
+			ctx.forceSnapshotCollections.add(name)
+			return
+		}
+
+		if (isAppStateSyncIrrecoverable(error, attempt)) {
+			logger.warn(logData, `failed to sync ${name} from v${version}, giving up`)
+			ctx.collectionsToHandle.delete(name)
+			return
+		}
+
+		logger.info(logData, `failed to sync ${name} from v${version}, forcing snapshot retry`)
+		ctx.forceSnapshotCollections.add(name)
+	}
+
+	type SyncDecodedBatchContext = {
+		decoded: Awaited<ReturnType<typeof extractSyncdPatches>>
+		states: { [T in WAPatchName]: LTHashState }
+		initialVersionMap: { [T in WAPatchName]?: number }
+		getCachedKey: (keyId: string) => Promise<proto.Message.IAppStateSyncKeyData | null | undefined>
+		consumeLastMissingKeyId: () => string | undefined
+		assignMutations: (source: ChatMutationMap, fromSnapshot: boolean) => void
+		attemptsMap: { [T in WAPatchName]?: number }
+		missingKeysByCollection: Map<WAPatchName, Set<string>>
+		forceSnapshotCollections: Set<WAPatchName>
+		collectionsToHandle: Set<WAPatchName>
+	}
+
+	const syncDecodedCollectionsBatch = async (batch: SyncDecodedBatchContext) => {
+		for (const key in batch.decoded) {
+			const name = key as WAPatchName
+			batch.consumeLastMissingKeyId()
+			try {
+				await applyDecodedCollection(
+					name,
+					batch.decoded[name],
+					batch.states,
+					batch.initialVersionMap,
+					batch.getCachedKey,
+					batch.assignMutations,
+					batch.collectionsToHandle
+				)
+			} catch (error) {
+				handleCollectionSyncFailure({
+					name,
+					error,
+					version: batch.states[name]?.version ?? 0,
+					trackedMissingKeyId: batch.consumeLastMissingKeyId(),
+					attemptsMap: batch.attemptsMap,
+					missingKeysByCollection: batch.missingKeysByCollection,
+					forceSnapshotCollections: batch.forceSnapshotCollections,
+					collectionsToHandle: batch.collectionsToHandle
+				})
+			}
+		}
+	}
+
+	const runAppStateSyncTransaction = async (
+		collections: readonly WAPatchName[],
+		getCachedKey: (keyId: string) => Promise<proto.Message.IAppStateSyncKeyData | null | undefined>,
+		consumeLastMissingKeyId: () => string | undefined,
+		assignMutations: (source: ChatMutationMap, fromSnapshot: boolean) => void
+	) => {
+		const initialVersionMap: { [T in WAPatchName]?: number } = {}
+		await authState.keys.transaction(async () => {
+			const collectionsToHandle = new Set<WAPatchName>(collections)
+			const attemptsMap: { [T in WAPatchName]?: number } = {}
+			const forceSnapshotCollections = new Set<WAPatchName>()
+			const missingKeysByCollection = new Map<WAPatchName, Set<string>>()
+			while (collectionsToHandle.size) {
+				const states = {} as { [T in WAPatchName]: LTHashState }
+				const nodes = await prepareCollectionSyncNodes(
+					collectionsToHandle,
+					forceSnapshotCollections,
+					initialVersionMap,
+					states
+				)
+				const result = await query({
+					tag: 'iq',
+					attrs: { to: S_WHATSAPP_NET, xmlns: 'w:sync:app:state', type: 'set' },
+					content: [{ tag: 'sync', attrs: {}, content: nodes }]
+				})
+				const decoded = await extractSyncdPatches(result, config?.options, getMediaHost())
+				await syncDecodedCollectionsBatch({
+					decoded,
+					states,
+					initialVersionMap,
+					getCachedKey,
+					consumeLastMissingKeyId,
+					assignMutations,
+					attemptsMap,
+					missingKeysByCollection,
+					forceSnapshotCollections,
+					collectionsToHandle
+				})
+			}
+		}, authState?.creds?.me?.id || 'resync-app-state')
+	}
+
+	const resyncAppStateBuffered = ev.createBufferedFunction(
 		async (collections: readonly WAPatchName[], isInitialSync: boolean) => {
 			const appStateSyncKeyCache = new Map<string, proto.Message.IAppStateSyncKeyData | null>()
-
-			const getCachedAppStateSyncKey = async (
-				keyId: string
-			): Promise<proto.Message.IAppStateSyncKeyData | null | undefined> => {
-				if (appStateSyncKeyCache.has(keyId)) {
-					return appStateSyncKeyCache.get(keyId) ?? undefined
+			let lastMissingKeyId: string | undefined
+			const getCachedAppStateSyncKey = async (keyId: string) => {
+				if (!appStateSyncKeyCache.has(keyId)) {
+					const fetched = await getAppStateSyncKey(keyId)
+					appStateSyncKeyCache.set(keyId, fetched ?? null)
 				}
 
-				const key = await getAppStateSyncKey(keyId)
-				appStateSyncKeyCache.set(keyId, key ?? null)
+				const key = appStateSyncKeyCache.get(keyId) ?? undefined
+				if (!key) {
+					lastMissingKeyId = keyId
+				}
+
 				return key
 			}
 
-			// we use this to determine which events to fire
-			// otherwise when we resync from scratch -- all notifications will fire
-			const initialVersionMap: { [T in WAPatchName]?: number } = {}
+			const consumeLastMissingKeyId = () => {
+				const id = lastMissingKeyId
+				lastMissingKeyId = undefined
+				return id
+			}
+
 			const globalMutationMap: ChatMutationMap = {}
 			const assignMutations = (source: ChatMutationMap, fromSnapshot: boolean) => {
 				for (const mutationKey in source) {
-					globalMutationMap[mutationKey] = {
-						...source[mutationKey]!,
-						fromSnapshot
-					}
+					globalMutationMap[mutationKey] = { ...source[mutationKey]!, fromSnapshot }
 				}
 			}
 
-			await authState.keys.transaction(async () => {
-				const collectionsToHandle = new Set<string>(collections)
-				// in case something goes wrong -- ensure we don't enter a loop that cannot be exited from
-				const attemptsMap: { [T in WAPatchName]?: number } = {}
-				// collections that failed and need a full snapshot on retry
-				// mirrors WA Web's ErrorFatal -> force snapshot behavior
-				const forceSnapshotCollections = new Set<WAPatchName>()
-				// keep executing till all collections are done
-				// sometimes a single patch request will not return all the patches (God knows why)
-				// so we fetch till they're all done (this is determined by the "has_more_patches" flag)
-				while (collectionsToHandle.size) {
-					const states = {} as { [T in WAPatchName]: LTHashState }
-					const nodes: BinaryNode[] = []
-
-					for (const name of collectionsToHandle as Set<WAPatchName>) {
-						const result = await authState.keys.get('app-state-sync-version', [name])
-						let state = result[name]
-
-						if (state) {
-							state = ensureLTHashStateVersion(state)
-							if (typeof initialVersionMap[name] === 'undefined') {
-								initialVersionMap[name] = state.version
-							}
-						} else {
-							state = newLTHashState()
-						}
-
-						states[name] = state
-
-						const shouldForceSnapshot = forceSnapshotCollections.has(name)
-						if (shouldForceSnapshot) {
-							forceSnapshotCollections.delete(name)
-						}
-
-						logger.info(`resyncing ${name} from v${state.version}${shouldForceSnapshot ? ' (forcing snapshot)' : ''}`)
-
-						nodes.push({
-							tag: 'collection',
-							attrs: {
-								name,
-								version: state.version.toString(),
-								// return snapshot if syncing from scratch or forcing after a failed attempt
-								return_snapshot: (shouldForceSnapshot || !state.version).toString()
-							}
-						})
-					}
-
-					const result = await query({
-						tag: 'iq',
-						attrs: {
-							to: S_WHATSAPP_NET,
-							xmlns: 'w:sync:app:state',
-							type: 'set'
-						},
-						content: [
-							{
-								tag: 'sync',
-								attrs: {},
-								content: nodes
-							}
-						]
-					})
-
-					// extract from binary node
-					// Stage 11: route the external-blob download (for collections too
-					// large to inline) through the socket's `media_conn` host so the
-					// app-state sync hits the same shard as the upload path.
-					const decoded = await extractSyncdPatches(result, config?.options, getMediaHost())
-					for (const key in decoded) {
-						const name = key as WAPatchName
-						const { patches, hasMorePatches, snapshot } = decoded[name]
-						try {
-							if (snapshot) {
-								const { state: newState, mutationMap } = await decodeSyncdSnapshot(
-									name,
-									snapshot,
-									getCachedAppStateSyncKey,
-									initialVersionMap[name],
-									appStateMacVerification.snapshot,
-									logger
-								)
-								states[name] = newState
-								assignMutations(mutationMap, true)
-
-								logger.info(`restored state of ${name} from snapshot to v${newState.version} with mutations`)
-
-								await authState.keys.set({ 'app-state-sync-version': { [name]: newState } })
-							}
-
-							// only process if there are syncd patches
-							if (patches.length) {
-								const { state: newState, mutationMap } = await decodePatches(
-									name,
-									patches,
-									states[name],
-									getCachedAppStateSyncKey,
-									config.options,
-									initialVersionMap[name],
-									logger,
-									appStateMacVerification.patch,
-									getMediaHost()
-								)
-
-								await authState.keys.set({ 'app-state-sync-version': { [name]: newState } })
-
-								logger.info(`synced ${name} to v${newState.version}`)
-								initialVersionMap[name] = newState.version
-
-								assignMutations(mutationMap, false)
-							}
-
-							if (hasMorePatches) {
-								logger.info(`${name} has more patches...`)
-							} else {
-								// collection is done with sync
-								collectionsToHandle.delete(name)
-							}
-						} catch (error: any) {
-							attemptsMap[name] = (attemptsMap[name] || 0) + 1
-
-							const logData = {
-								name,
-								attempt: attemptsMap[name],
-								version: states[name].version,
-								statusCode: error.output?.statusCode,
-								errorType: error.name,
-								error: error.stack
-							}
-
-							if (isMissingKeyError(error) && attemptsMap[name] >= MAX_SYNC_ATTEMPTS) {
-								// WA Web treats missing keys as "Blocked" — park the collection
-								// until the key arrives via APP_STATE_SYNC_KEY_SHARE.
-								logger.warn(
-									logData,
-									`${name} blocked on missing key from v${states[name].version}, parking after ${attemptsMap[name]} attempts`
-								)
-								blockedCollections.add(name)
-								collectionsToHandle.delete(name)
-							} else if (isMissingKeyError(error)) {
-								// Retry with a snapshot which may use a different key.
-								logger.info(
-									logData,
-									`${name} blocked on missing key from v${states[name].version}, retrying with snapshot`
-								)
-								forceSnapshotCollections.add(name)
-							} else if (isAppStateSyncIrrecoverable(error, attemptsMap[name])) {
-								logger.warn(logData, `failed to sync ${name} from v${states[name].version}, giving up`)
-								collectionsToHandle.delete(name)
-							} else {
-								logger.info(logData, `failed to sync ${name} from v${states[name].version}, forcing snapshot retry`)
-								// force a full snapshot on retry to recover from
-								// corrupted local state (e.g. LTHash MAC mismatch)
-								forceSnapshotCollections.add(name)
-							}
-						}
-					}
-				}
-			}, authState?.creds?.me?.id || 'resync-app-state')
+			await runAppStateSyncTransaction(collections, getCachedAppStateSyncKey, consumeLastMissingKeyId, assignMutations)
 
 			const { onMutation } = newAppStateChunkHandler(isInitialSync)
 			for (const key in globalMutationMap) {
@@ -755,6 +965,15 @@ export const makeChatsSocket = (config: SocketConfig) => {
 			}
 		}
 	)
+
+	const resyncAppState = async (collections: readonly WAPatchName[], isInitialSync: boolean) => {
+		const activeCollections = filterSyncableCollections(collections, isInitialSync)
+		if (activeCollections.length === 0) {
+			return
+		}
+
+		await resyncAppStateBuffered(activeCollections, isInitialSync)
+	}
 
 	/**
 	 * fetch the profile picture of a user/group
@@ -1359,18 +1578,21 @@ export const makeChatsSocket = (config: SocketConfig) => {
 	ws.on('CB:chatstate', handlePresenceUpdate)
 
 	ws.on('CB:ib,,dirty', async (node: BinaryNode) => {
-		const { attrs } = getBinaryNodeChild(node, 'dirty')!
+		const dirtyNode = getBinaryNodeChild(node, 'dirty')
+		if (!dirtyNode) {
+			return
+		}
+
+		const { attrs } = dirtyNode
 		const type = attrs.type
 		switch (type) {
 			case 'account_sync':
 				if (attrs.timestamp) {
-					let { lastAccountSyncTimestamp } = authState.creds
-					if (lastAccountSyncTimestamp) {
-						await cleanDirtyBits('account_sync', lastAccountSyncTimestamp)
+					const timestamp = Number(attrs.timestamp)
+					if (Number.isFinite(timestamp) && timestamp > 0) {
+						await cleanDirtyBits('account_sync', timestamp)
+						ev.emit('creds.update', { lastAccountSyncTimestamp: timestamp })
 					}
-
-					lastAccountSyncTimestamp = +attrs.timestamp
-					ev.emit('creds.update', { lastAccountSyncTimestamp })
 				}
 
 				break
@@ -1386,6 +1608,7 @@ export const makeChatsSocket = (config: SocketConfig) => {
 	ev.on('connection.update', ({ connection, receivedPendingNotifications }) => {
 		if (connection === 'close') {
 			blockedCollections.clear()
+			requestedAppStateSyncKeys.clear()
 			clearTimeout(historySyncPausedTimeout)
 			historySyncPausedTimeout = undefined
 		}
@@ -1457,25 +1680,86 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		}, 20_000)
 	})
 
+	const triggerUnblockedCollectionsResync = (collections: WAPatchName[]) => {
+		if (collections.length === 0) {
+			return
+		}
+
+		logger.info({ collections }, 'app state sync key arrived, re-syncing blocked collections')
+		resyncAppState(collections, false).catch(error => onUnexpectedError(error, 'blocked collections resync'))
+	}
+
+	const unblockCollectionsWithStoredKeys = async (candidates: Array<[WAPatchName, BlockedAppStateCollection]>) => {
+		const unblocked: WAPatchName[] = []
+		for (const [name, entry] of candidates) {
+			const found = await authState.keys.get('app-state-sync-key', [...entry.missingKeyIds])
+			const arrivedIds = Object.keys(found).filter(id => Boolean(found[id]))
+			if (arrivedIds.length > 0 && blockedCollections.get(name) === entry) {
+				for (const id of arrivedIds) {
+					requestedAppStateSyncKeys.del(id)
+				}
+
+				blockedCollections.delete(name)
+				unblocked.push(name)
+			}
+		}
+
+		triggerUnblockedCollectionsResync(unblocked)
+	}
+
+	const unblockAppStateCollectionsForKeys = (keyIds: readonly string[], triggerResync = true): WAPatchName[] => {
+		const validKeyIds = keyIds.filter(Boolean)
+		for (const id of validKeyIds) {
+			requestedAppStateSyncKeys.del(id)
+		}
+
+		if (validKeyIds.length === 0 || blockedCollections.size === 0) {
+			return []
+		}
+
+		if (syncState === SyncState.Syncing) {
+			blockedCollections.clear()
+			return []
+		}
+
+		const unblocked: WAPatchName[] = []
+		for (const [name, entry] of blockedCollections) {
+			if (entry.missingKeyIds.size === 0 || validKeyIds.some(id => entry.missingKeyIds.has(id))) {
+				blockedCollections.delete(name)
+				unblocked.push(name)
+			}
+		}
+
+		if (triggerResync) {
+			triggerUnblockedCollectionsResync(unblocked)
+		}
+
+		return unblocked
+	}
+
 	// When an app state sync key arrives (myAppStateKeyId is set) and there are
-	// collections blocked on a missing key, trigger a re-sync for just those collections.
-	// This mirrors WA Web's Blocked → retry-on-key-arrival behavior.
+	// collections blocked on a missing key, immediately unblock and re-sync any
+	// collection whose missing key(s) arrived (including multi-key share batches).
 	ev.on('creds.update', ({ myAppStateKeyId }) => {
 		if (!myAppStateKeyId || blockedCollections.size === 0) {
 			return
 		}
 
-		// If we're in the middle of a full sync, doAppStateSync handles all collections
 		if (syncState === SyncState.Syncing) {
+			requestedAppStateSyncKeys.del(myAppStateKeyId)
 			blockedCollections.clear()
 			return
 		}
 
-		const collections = [...blockedCollections] as WAPatchName[]
-		blockedCollections.clear()
-
-		logger.info({ collections }, 'app state sync key arrived, re-syncing blocked collections')
-		resyncAppState(collections, false).catch(error => onUnexpectedError(error, 'blocked collections resync'))
+		unblockAppStateCollectionsForKeys([myAppStateKeyId], true)
+		if (blockedCollections.size > 0) {
+			const remaining = [...blockedCollections.entries()].filter(([, entry]) => entry.missingKeyIds.size > 0)
+			if (remaining.length > 0) {
+				unblockCollectionsWithStoredKeys(remaining).catch(error =>
+					onUnexpectedError(error, 'blocked collections key lookup')
+				)
+			}
+		}
 	})
 
 	ev.on('lid-mapping.update', async ({ lid, pn }) => {
@@ -1491,6 +1775,14 @@ export const makeChatsSocket = (config: SocketConfig) => {
 			clearTimeout(awaitingSyncTimeout)
 			awaitingSyncTimeout = undefined
 		}
+
+		if (historySyncPausedTimeout) {
+			clearTimeout(historySyncPausedTimeout)
+			historySyncPausedTimeout = undefined
+		}
+
+		blockedCollections.clear()
+		requestedAppStateSyncKeys.clear()
 
 		if (!config.placeholderResendCache && placeholderResendCache.close) {
 			placeholderResendCache.close()
@@ -1535,6 +1827,10 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		updateDefaultDisappearingMode,
 		getBusinessProfile,
 		resyncAppState,
+		isAppStateCollectionBlocked,
+		registerAppStateSyncKeyRequester,
+		requestAppStateSyncKeys,
+		unblockAppStateCollectionsForKeys,
 		chatModify,
 		cleanDirtyBits,
 		addOrEditContact,

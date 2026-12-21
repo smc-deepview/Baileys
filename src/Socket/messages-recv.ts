@@ -127,6 +127,9 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		query,
 		upsertMessage,
 		resyncAppState,
+		isAppStateCollectionBlocked,
+		registerAppStateSyncKeyRequester,
+		requestAppStateSyncKeys,
 		assertSessions,
 		sendNode,
 		relayMessage,
@@ -242,6 +245,77 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		}, 8_000)
 
 		return sendPeerDataOperationMessage(pdoMessage)
+	}
+
+	const sendAppStateSyncKeyRequest = async (keyIds: readonly string[]): Promise<string | undefined> => {
+		if (!authState.creds.me?.id) {
+			throw new Boom('Not authenticated')
+		}
+
+		if (typeof relayMessage !== 'function') {
+			return undefined
+		}
+
+		const parsedKeyIds = keyIds
+			.filter(id => typeof id === 'string' && id.length > 0)
+			.map(id => ({ keyId: Buffer.from(id, 'base64') }))
+			.filter(entry => entry.keyId.byteLength > 0)
+		if (parsedKeyIds.length === 0) {
+			return undefined
+		}
+
+		const protocolMessage: proto.IMessage = {
+			protocolMessage: {
+				type: proto.Message.ProtocolMessage.Type.APP_STATE_SYNC_KEY_REQUEST,
+				appStateSyncKeyRequest: {
+					keyIds: parsedKeyIds
+				}
+			}
+		}
+
+		const meJid = jidNormalizedUser(authState.creds.me.id)
+		logger.info({ keyIds }, 'requesting missing app state sync keys from primary device')
+		return relayMessage(meJid, protocolMessage, {
+			additionalAttributes: {
+				category: 'peer',
+				push_priority: 'high_force'
+			},
+			additionalNodes: [
+				{
+					tag: 'meta',
+					attrs: { appdata: 'default' }
+				}
+			]
+		})
+	}
+
+	registerAppStateSyncKeyRequester?.(sendAppStateSyncKeyRequest)
+
+	const requestAppStateSyncKey = async (keyIds: readonly string[]): Promise<string | undefined> => {
+		if (!authState.creds.me?.id) {
+			throw new Boom('Not authenticated')
+		}
+
+		if (typeof requestAppStateSyncKeys === 'function') {
+			return requestAppStateSyncKeys(keyIds)
+		}
+
+		return sendAppStateSyncKeyRequest(keyIds)
+	}
+
+	const handleServerSyncNotification = async (node: BinaryNode) => {
+		const update = getBinaryNodeChild(node, 'collection')
+		if (!update) {
+			return
+		}
+
+		const name = update.attrs.name as WAPatchName
+		if (isAppStateCollectionBlocked?.(name)) {
+			logger.debug({ name }, 'skipping server_sync notification for blocked app state collection')
+			return
+		}
+
+		await resyncAppState([name], false)
 	}
 
 	const handleMexNotification = async (node: BinaryNode) => {
@@ -1106,12 +1180,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 				break
 			case 'server_sync':
-				const update = getBinaryNodeChild(node, 'collection')
-				if (update) {
-					const name = update.attrs.name as WAPatchName
-					await resyncAppState([name], false)
-				}
-
+				await handleServerSyncNotification(node)
 				break
 			case 'picture':
 				const setPicture = getBinaryNodeChild(node, 'set')
@@ -2532,6 +2601,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		rejectCall,
 		fetchMessageHistory,
 		requestPlaceholderResend,
+		requestAppStateSyncKey,
 		messageRetryManager
 	})
 }
