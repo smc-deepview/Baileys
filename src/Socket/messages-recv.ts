@@ -2444,6 +2444,16 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 	ws.on('CB:notification', async (node: BinaryNode) => {
 		await processNode('notification', node, 'handling notification', handleNotification)
 	})
+
+	const handleStatusStanza = async (node: BinaryNode) => {
+		if (!node?.attrs?.id || !node.attrs.from) {
+			return
+		}
+
+		await sendMessageAck(node).catch(err => reportUnexpectedError(err, 'acking status'))
+	}
+
+	ws.on('CB:status', handleStatusStanza)
 	ws.on('CB:ack,class:message', (node: BinaryNode) => {
 		handleBadAck(node).catch(error => reportUnexpectedError(error, 'handling bad ack'))
 	})
