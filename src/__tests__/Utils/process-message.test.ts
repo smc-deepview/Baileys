@@ -158,6 +158,32 @@ describe('cleanMessage', () => {
 			const message = createBaseMessage({}, {})
 			expect(() => cleanMessage(message, meId, meLid)).not.toThrow()
 		})
+
+		it('keeps participant undefined on 1:1 DM messages so MessageKey.encode omits protobuf tag 4', () => {
+			const dmImplicit = createBaseMessage({
+				remoteJid: '1234567890:15@s.whatsapp.net',
+				fromMe: false,
+				id: 'DM_IMPLICIT'
+			})
+			const dmExplicitUndefined = createBaseMessage({
+				remoteJid: '1234567890:15@s.whatsapp.net',
+				participant: undefined,
+				fromMe: true,
+				id: 'DM_EXPLICIT_UNDEF'
+			})
+
+			cleanMessage(dmImplicit, meId, meLid)
+			cleanMessage(dmExplicitUndefined, meId, meLid)
+
+			expect(dmImplicit.key.remoteJid).toBe('1234567890@s.whatsapp.net')
+			expect(dmImplicit.key.participant).toBeUndefined()
+			expect(dmExplicitUndefined.key.participant).toBeUndefined()
+
+			const wireBytes = proto.MessageKey.encode(dmImplicit.key).finish()
+			// Protobuf tag 4 (participant, wire type 2) with empty string would encode [0x22, 0x00]
+			const decodedWire = proto.MessageKey.decode(wireBytes)
+			expect(Object.prototype.hasOwnProperty.call(decodedWire, 'participant')).toBe(false)
+		})
 	})
 })
 

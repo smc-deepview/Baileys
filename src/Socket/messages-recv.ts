@@ -110,6 +110,31 @@ function isValidEnforcementType(value: string | undefined): value is ReachoutTim
 	return typeof value === 'string' && ENFORCEMENT_TYPE_VALUES.has(value)
 }
 
+export const buildSecretEditPlaceholderResend = (
+	msg: WAMessage,
+	targetMessageKey: proto.IMessageKey
+): { cleanKey: WAMessageKey; msgData: Partial<WAMessage> } => {
+	const preferTargetRemoteJid =
+		Boolean(msg.key.fromMe || isJidGroup(msg.key.remoteJid!)) && Boolean(targetMessageKey.remoteJid)
+	const normalizedParticipant = msg.key.participant ? jidNormalizedUser(msg.key.participant) : undefined
+	const cleanKey: WAMessageKey = {
+		remoteJid: preferTargetRemoteJid
+			? jidNormalizedUser(targetMessageKey.remoteJid!)
+			: jidNormalizedUser(msg.key.remoteJid!),
+		fromMe: msg.key.fromMe,
+		id: msg.key.id,
+		...(normalizedParticipant ? { participant: normalizedParticipant } : {})
+	}
+	const msgData: Partial<WAMessage> = {
+		key: { ...msg.key },
+		messageTimestamp: msg.messageTimestamp,
+		pushName: msg.pushName,
+		participant: msg.participant,
+		verifiedBizName: msg.verifiedBizName
+	}
+	return { cleanKey, msgData }
+}
+
 export const makeMessagesRecvSocket = (config: SocketConfig) => {
 	const { logger, retryRequestDelayMs, maxMsgRetryCount, getMessage, shouldIgnoreJid, enableAutoSessionRecreation } =
 		config
@@ -1873,6 +1898,266 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		}
 	}
 
+	const storeEnvelopeAltMapping = async (msg: WAMessage) => {
+		const alt = msg.key.participantAlt || msg.key.remoteJidAlt
+		if (!alt) {
+			return
+		}
+
+		const altServer = jidDecode(alt)?.server
+		const primaryJid = msg.key.participant || msg.key.remoteJid!
+		if (altServer === 'lid') {
+			if (!(await signalRepository.lidMapping.getPNForLID(alt))) {
+				await signalRepository.lidMapping.storeLIDPNMappings([{ lid: alt, pn: primaryJid }])
+				await signalRepository.migrateSession(primaryJid, alt)
+			}
+		} else {
+			await signalRepository.lidMapping.storeLIDPNMappings([{ lid: primaryJid, pn: alt }])
+			await signalRepository.migrateSession(alt, primaryJid)
+		}
+	}
+
+	const maybeRequestSecretEditResend = async (msg: WAMessage) => {
+		// Reactive 1:1 edit recovery via PeerDataOperation PLACEHOLDER_MESSAGE_RESEND
+		try {
+			const sec = normalizeMessageContent(msg.message)?.secretEncryptedMessage
+			if (
+				sec?.secretEncType === proto.Message.SecretEncryptedMessage.SecretEncType.MESSAGE_EDIT &&
+				sec.targetMessageKey?.id &&
+				msg.key?.id
+			) {
+				const targetMsg = await getMessage(sec.targetMessageKey)
+				if (!targetMsg?.messageContextInfo?.messageSecret) {
+					const { cleanKey, msgData } = buildSecretEditPlaceholderResend(msg, sec.targetMessageKey)
+					logger.info(
+						{ editKey: msg.key, targetKey: sec.targetMessageKey },
+						'secret 1:1 edit undecryptable — requesting placeholder resend of the edit'
+					)
+					requestPlaceholderResend(cleanKey, msgData).catch(err =>
+						logger.warn({ err: (err as Error)?.message }, 'placeholder resend for secret edit failed')
+					)
+				}
+			}
+		} catch (e) {
+			logger.warn({ err: (e as Error)?.message }, 'secret-edit resend check failed')
+		}
+	}
+
+	const isExcludedUnavailableType = (unavailableType: string | undefined): boolean =>
+		unavailableType === 'bot_unavailable_fanout' ||
+		unavailableType === 'hosted_unavailable_fanout' ||
+		unavailableType === 'view_once_unavailable_fanout'
+
+	const handleUnavailableCiphertextMessage = async (
+		node: BinaryNode,
+		msg: WAMessage,
+		markAcked: () => void
+	): Promise<'halt' | 'continue'> => {
+		const unavailableType = getBinaryNodeChild(node, 'unavailable')?.attrs?.type
+		if (isExcludedUnavailableType(unavailableType)) {
+			logger.debug({ msgId: msg.key.id, unavailableType }, 'skipping placeholder resend for excluded unavailable type')
+			markAcked()
+			await sendMessageAck(node)
+			return 'halt'
+		}
+
+		const messageAge = unixTimestampSeconds() - toNumber(msg.messageTimestamp)
+		if (messageAge > PLACEHOLDER_MAX_AGE_SECONDS) {
+			logger.debug({ msgId: msg.key.id, messageAge }, 'skipping placeholder resend for old message')
+			markAcked()
+			await sendMessageAck(node)
+			return 'halt'
+		}
+
+		const cleanKey: proto.IMessageKey = {
+			remoteJid: msg.key.remoteJid,
+			fromMe: msg.key.fromMe,
+			id: msg.key.id,
+			participant: msg.key.participant
+		}
+		const msgData: Partial<WAMessage> = {
+			key: msg.key,
+			messageTimestamp: msg.messageTimestamp,
+			pushName: msg.pushName,
+			participant: msg.participant,
+			verifiedBizName: msg.verifiedBizName
+		}
+		requestPlaceholderResend(cleanKey, msgData)
+			.then(requestId => {
+				if (requestId && requestId !== 'RESOLVED') {
+					logger.debug({ msgId: msg.key.id, requestId }, 'requested placeholder resend for unavailable message')
+					ev.emit('messages.update', [
+						{ key: msg.key, update: { messageStubParameters: [NO_MESSAGE_FOUND_ERROR_TEXT, requestId] } }
+					])
+				}
+			})
+			.catch(err =>
+				logger.warn({ err, msgId: msg.key.id }, 'failed to request placeholder resend for unavailable message')
+			)
+		markAcked()
+		await sendMessageAck(node)
+		return 'continue'
+	}
+
+	const sendDecryptionRetry = async (node: BinaryNode, markAcked: () => void) => {
+		logger.debug('[handleMessage] Attempting retry request for failed decryption')
+		await retryMutex.mutex(async () => {
+			try {
+				if (!ws.isOpen) {
+					logger.debug({ node }, 'Connection closed, skipping retry')
+					return
+				}
+
+				const encNode = getBinaryNodeChild(node, 'enc')
+				await sendRetryRequest(node, !encNode)
+				if (retryRequestDelayMs) {
+					await delay(retryRequestDelayMs)
+				}
+			} catch (err) {
+				logger.error({ err }, 'Failed to send retry')
+			}
+
+			markAcked()
+			await sendMessageAck(node, NACK_REASONS.UnhandledError)
+		})
+	}
+
+	const handleCiphertextMessage = async (
+		node: BinaryNode,
+		msg: WAMessage,
+		markAcked: () => void
+	): Promise<'halt' | 'continue'> => {
+		if (msg.category === 'peer') {
+			logger.debug(
+				{ key: msg.key, params: msg.messageStubParameters },
+				'undecryptable peer message: acking without peer_msg or retry receipt'
+			)
+			markAcked()
+			await sendMessageAck(node)
+			return 'halt'
+		}
+
+		if (msg?.messageStubParameters?.[0] === MISSING_KEYS_ERROR_TEXT) {
+			logger.debug({ msgId: msg.key.id }, 'message missing keys, clean ack')
+			markAcked()
+			await sendMessageAck(node)
+			return 'halt'
+		}
+
+		if (msg.messageStubParameters?.[0] === NO_MESSAGE_FOUND_ERROR_TEXT) {
+			return handleUnavailableCiphertextMessage(node, msg, markAcked)
+		}
+
+		if (msg.key.fromMe) {
+			logger.debug({ key: msg.key }, 'undecryptable fromMe message: acking without a retry receipt')
+			markAcked()
+			await sendMessageAck(node)
+			return 'halt'
+		}
+
+		if (isJidStatusBroadcast(msg.key.remoteJid!)) {
+			const messageAge = unixTimestampSeconds() - toNumber(msg.messageTimestamp)
+			if (messageAge > STATUS_EXPIRY_SECONDS) {
+				logger.debug(
+					{ msgId: msg.key.id, messageAge, remoteJid: msg.key.remoteJid },
+					'skipping retry for expired status message'
+				)
+				markAcked()
+				await sendMessageAck(node)
+				return 'halt'
+			}
+		}
+
+		await sendDecryptionRetry(node, markAcked)
+		return 'continue'
+	}
+
+	const ackDecryptedMessage = async (
+		node: BinaryNode,
+		msg: WAMessage,
+		category: string | undefined,
+		author: string,
+		markAcked: () => void
+	): Promise<{
+		histSyncReceiptJid?: string
+		deferredHistoryDelivery?: { historyMsg: proto.Message.IHistorySyncNotification; receiptJid: string | undefined }
+	}> => {
+		if (messageRetryManager && msg.key.id) {
+			messageRetryManager.cancelPendingPhoneRequest(msg.key.id)
+		}
+
+		if (isJidNewsletter(msg.key.remoteJid!)) {
+			markAcked()
+			await sendMessageAck(node)
+			logger.debug({ key: msg.key }, 'processed newsletter message without receipts')
+			return {}
+		}
+
+		let type: MessageReceiptType = undefined
+		let participant = msg.key.participant
+		if (category === 'peer') {
+			type = 'peer_msg'
+		} else if (msg.key.fromMe) {
+			type = 'sender'
+			if (isLidUser(msg.key.remoteJid!) || isLidUser(msg.key.remoteJidAlt)) {
+				const altJid = node.attrs.participant_pn || node.attrs.sender_pn
+				participant = resolveSenderReceiptParticipant(author, altJid)
+			}
+		} else if (!sendActiveReceipts) {
+			type = 'inactive'
+		}
+
+		markAcked()
+		await sendReceipt(msg.key.remoteJid!, participant!, [msg.key.id!], type)
+
+		const isAnyHistoryMsg = getHistoryMsg(msg.message!)
+		if (!isAnyHistoryMsg) {
+			return {}
+		}
+
+		const histSyncReceiptJid = jidNormalizedUser(msg.key.remoteJid!)
+		return {
+			histSyncReceiptJid,
+			deferredHistoryDelivery: { historyMsg: isAnyHistoryMsg, receiptJid: histSyncReceiptJid }
+		}
+	}
+
+	const processMessageInChatMutex = async (
+		node: BinaryNode,
+		msg: WAMessage,
+		category: string | undefined,
+		author: string,
+		decrypt: () => Promise<void>,
+		markAcked: () => void
+	) => {
+		await decrypt()
+		await maybeRequestSecretEditResend(msg)
+		if (msg.key?.remoteJid && msg.key?.id && msg.message && messageRetryManager) {
+			messageRetryManager.addRecentMessage(msg.key.remoteJid, msg.key.id, msg.message)
+		}
+
+		let histSyncReceiptJid: string | undefined
+		let deferredHistoryDelivery:
+			| { historyMsg: proto.Message.IHistorySyncNotification; receiptJid: string | undefined }
+			| undefined
+		if (msg.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT) {
+			if ((await handleCiphertextMessage(node, msg, markAcked)) === 'halt') {
+				return undefined
+			}
+		} else {
+			const ackRes = await ackDecryptedMessage(node, msg, category, author, markAcked)
+			histSyncReceiptJid = ackRes.histSyncReceiptJid
+			deferredHistoryDelivery = ackRes.deferredHistoryDelivery
+		}
+
+		cleanMessage(msg, authState.creds.me!.id, authState.creds.me!.lid!)
+		if (!deferredHistoryDelivery) {
+			await deliverDecryptedMessage(msg, !!node.attrs.offline, undefined, histSyncReceiptJid)
+		}
+
+		return deferredHistoryDelivery
+	}
+
 	const handleMessage = async (node: BinaryNode) => {
 		const encNode = getBinaryNodeChild(node, 'enc')
 		// TODO: temporary fix for crashes and issues resulting of failed msmsg decryption
@@ -1883,6 +2168,9 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		}
 
 		let acked = false
+		const markAcked = () => {
+			acked = true
+		}
 
 		try {
 			const {
@@ -1891,254 +2179,12 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				author,
 				decrypt
 			} = decryptMessageNode(node, authState.creds.me!.id, authState.creds.me!.lid || '', signalRepository, logger)
-
-			const alt = msg.key.participantAlt || msg.key.remoteJidAlt
-			// store new mappings we didn't have before
-			if (!!alt) {
-				const altServer = jidDecode(alt)?.server
-				const primaryJid = msg.key.participant || msg.key.remoteJid!
-				if (altServer === 'lid') {
-					if (!(await signalRepository.lidMapping.getPNForLID(alt))) {
-						await signalRepository.lidMapping.storeLIDPNMappings([{ lid: alt, pn: primaryJid }])
-						await signalRepository.migrateSession(primaryJid, alt)
-					}
-				} else {
-					await signalRepository.lidMapping.storeLIDPNMappings([{ lid: primaryJid, pn: alt }])
-					await signalRepository.migrateSession(alt, primaryJid)
-				}
-			}
-
-			let deferredHistoryDelivery:
-				| {
-						historyMsg: proto.Message.IHistorySyncNotification
-						receiptJid: string | undefined
-				  }
-				| undefined
+			await storeEnvelopeAltMapping(msg)
 
 			const chatKey = msg.key?.remoteJid || node.attrs.from || '__default__'
-			await messageMutex.mutex(chatKey, async () => {
-				await decrypt()
-
-				// Reactive 1:1 edit recovery. WhatsApp delivers a message edit as a
-				// secret-encrypted message but does NOT give the sender's companion
-				// the original 1:1 message's messageSecret, so we can't decrypt the
-				// edit here (groups are unaffected — their secret IS delivered). Ask
-				// our own primary device to re-send the edit
-				// (PeerDataOperation PLACEHOLDER_MESSAGE_RESEND); the phone returns it
-				// as a plaintext protocolMessage edit that flows through normal
-				// capture. Fires ONLY when the secret is genuinely missing (so it
-				// can't double with a successful decrypt) and is deduped by
-				// placeholderResendCache.
-				try {
-					const sec = normalizeMessageContent(msg.message)?.secretEncryptedMessage
-					if (
-						sec?.secretEncType ===
-							proto.Message.SecretEncryptedMessage.SecretEncType.MESSAGE_EDIT &&
-						sec.targetMessageKey?.id &&
-						msg.key?.id
-					) {
-						const targetMsg = await getMessage(sec.targetMessageKey)
-						if (!targetMsg?.messageContextInfo?.messageSecret) {
-							logger.info(
-								{ editKey: msg.key, targetKey: sec.targetMessageKey },
-								'secret 1:1 edit undecryptable — requesting placeholder resend of the edit'
-							)
-							requestPlaceholderResend(msg.key).catch(err =>
-								logger.warn(
-									{ err: (err as Error)?.message },
-									'placeholder resend for secret edit failed'
-								)
-							)
-						}
-					}
-				} catch (e) {
-					logger.warn(
-						{ err: (e as Error)?.message },
-						'secret-edit resend check failed'
-					)
-				}
-
-				if (msg.key?.remoteJid && msg.key?.id && msg.message && messageRetryManager) {
-					messageRetryManager.addRecentMessage(msg.key.remoteJid, msg.key.id, msg.message)
-				}
-
-				let histSyncReceiptJid: string | undefined
-
-				// message failed to decrypt
-				if (msg.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT) {
-					if (msg.category === 'peer') {
-						// Peer protocol stanzas (history sync, app-state keys, PDO responses)
-						// must never trigger retry receipts or placeholder-resend loops, and
-						// must not receive a peer_msg delivery receipt when decryption failed.
-						logger.debug(
-							{ key: msg.key, params: msg.messageStubParameters },
-							'undecryptable peer message: acking without peer_msg or retry receipt'
-						)
-						acked = true
-						return sendMessageAck(node)
-					}
-					if (msg?.messageStubParameters?.[0] === MISSING_KEYS_ERROR_TEXT) {
-						logger.debug({ msgId: msg.key.id }, 'message missing keys, clean ack')
-						acked = true
-						return sendMessageAck(node)
-					}
-
-					if (msg.messageStubParameters?.[0] === NO_MESSAGE_FOUND_ERROR_TEXT) {
-						// Message arrived without encryption (e.g. CTWA ads messages).
-						// Check if this is eligible for placeholder resend (matching WA Web filters).
-						const unavailableNode = getBinaryNodeChild(node, 'unavailable')
-						const unavailableType = unavailableNode?.attrs?.type
-						if (
-							unavailableType === 'bot_unavailable_fanout' ||
-							unavailableType === 'hosted_unavailable_fanout' ||
-							unavailableType === 'view_once_unavailable_fanout'
-						) {
-							logger.debug(
-								{ msgId: msg.key.id, unavailableType },
-								'skipping placeholder resend for excluded unavailable type'
-							)
-							acked = true
-							return sendMessageAck(node)
-						}
-
-						const messageAge = unixTimestampSeconds() - toNumber(msg.messageTimestamp)
-						if (messageAge > PLACEHOLDER_MAX_AGE_SECONDS) {
-							logger.debug({ msgId: msg.key.id, messageAge }, 'skipping placeholder resend for old message')
-							acked = true
-							return sendMessageAck(node)
-						}
-
-						// Request the real content from the phone via placeholder resend PDO.
-						// Upsert the CIPHERTEXT stub as a placeholder (like WA Web's processPlaceholderMsg),
-						// and store the requestId in stubParameters[1] so users can correlate
-						// with the incoming PDO response event.
-						const cleanKey: proto.IMessageKey = {
-							remoteJid: msg.key.remoteJid,
-							fromMe: msg.key.fromMe,
-							id: msg.key.id,
-							participant: msg.key.participant
-						}
-						// Cache the original message metadata so the PDO response handler
-						// can preserve key fields (LID details etc.) that the phone may omit
-						const msgData: Partial<WAMessage> = {
-							key: msg.key,
-							messageTimestamp: msg.messageTimestamp,
-							pushName: msg.pushName,
-							participant: msg.participant,
-							verifiedBizName: msg.verifiedBizName
-						}
-						requestPlaceholderResend(cleanKey, msgData)
-							.then(requestId => {
-								if (requestId && requestId !== 'RESOLVED') {
-									logger.debug({ msgId: msg.key.id, requestId }, 'requested placeholder resend for unavailable message')
-									ev.emit('messages.update', [
-										{
-											key: msg.key,
-											update: { messageStubParameters: [NO_MESSAGE_FOUND_ERROR_TEXT, requestId] }
-										}
-									])
-								}
-							})
-							.catch(err => {
-								logger.warn({ err, msgId: msg.key.id }, 'failed to request placeholder resend for unavailable message')
-							})
-						acked = true
-						await sendMessageAck(node)
-						// Don't return — fall through to upsertMessage so the stub is emitted
-					} else {
-						if (msg.key.fromMe) {
-							logger.debug({ key: msg.key }, 'undecryptable fromMe message: acking without a retry receipt')
-							acked = true
-							return sendMessageAck(node)
-						}
-
-						// Skip retry for expired status messages (>24h old)
-						if (isJidStatusBroadcast(msg.key.remoteJid!)) {
-							const messageAge = unixTimestampSeconds() - toNumber(msg.messageTimestamp)
-							if (messageAge > STATUS_EXPIRY_SECONDS) {
-								logger.debug(
-									{ msgId: msg.key.id, messageAge, remoteJid: msg.key.remoteJid },
-									'skipping retry for expired status message'
-								)
-								acked = true
-								return sendMessageAck(node)
-							}
-						}
-
-						logger.debug('[handleMessage] Attempting retry request for failed decryption')
-
-						// WAWeb only retry-receipts here; server emits PreKeyLow if prekeys run low.
-						await retryMutex.mutex(async () => {
-							try {
-								if (!ws.isOpen) {
-									logger.debug({ node }, 'Connection closed, skipping retry')
-									return
-								}
-
-								const encNode = getBinaryNodeChild(node, 'enc')
-								await sendRetryRequest(node, !encNode)
-								if (retryRequestDelayMs) {
-									await delay(retryRequestDelayMs)
-								}
-							} catch (err) {
-								logger.error({ err }, 'Failed to send retry')
-							}
-
-							acked = true
-							await sendMessageAck(node, NACK_REASONS.UnhandledError)
-						})
-					}
-				} else {
-					if (messageRetryManager && msg.key.id) {
-						messageRetryManager.cancelPendingPhoneRequest(msg.key.id)
-					}
-
-					const isNewsletter = isJidNewsletter(msg.key.remoteJid!)
-					if (!isNewsletter) {
-						// no type in the receipt => message delivered
-						let type: MessageReceiptType = undefined
-						let participant = msg.key.participant
-						if (category === 'peer') {
-							// special peer message
-							type = 'peer_msg'
-						} else if (msg.key.fromMe) {
-							// message was sent by us from a different device
-							type = 'sender'
-							// need to specially handle this case
-							if (isLidUser(msg.key.remoteJid!) || isLidUser(msg.key.remoteJidAlt)) {
-								const altJid = node.attrs.participant_pn || node.attrs.sender_pn || msg.key.remoteJidAlt
-								participant = resolveSenderReceiptParticipant(author, altJid)
-							}
-						} else if (!sendActiveReceipts) {
-							type = 'inactive'
-						}
-
-						acked = true
-						await sendReceipt(msg.key.remoteJid!, participant!, [msg.key.id!], type)
-
-						// Defer hist_sync receipt until after upsertMessage processes the history blob
-						// so failed downloads/processing are not confirmed to the primary device.
-						const isAnyHistoryMsg = getHistoryMsg(msg.message!)
-						if (isAnyHistoryMsg) {
-							histSyncReceiptJid = jidNormalizedUser(msg.key.remoteJid!)
-							deferredHistoryDelivery = {
-								historyMsg: isAnyHistoryMsg,
-								receiptJid: histSyncReceiptJid
-							}
-						}
-					} else {
-						acked = true
-						await sendMessageAck(node)
-						logger.debug({ key: msg.key }, 'processed newsletter message without receipts')
-					}
-				}
-
-				cleanMessage(msg, authState.creds.me!.id, authState.creds.me!.lid!)
-
-				if (!deferredHistoryDelivery) {
-					await deliverDecryptedMessage(msg, !!node.attrs.offline, undefined, histSyncReceiptJid)
-				}
-			})
+			const deferredHistoryDelivery = await messageMutex.mutex(chatKey, () =>
+				processMessageInChatMutex(node, msg, category, author, decrypt, markAcked)
+			)
 
 			if (deferredHistoryDelivery) {
 				const { historyMsg, receiptJid } = deferredHistoryDelivery

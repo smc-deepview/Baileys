@@ -1,4 +1,5 @@
 import { jest } from '@jest/globals'
+import { proto } from '../../../WAProto/index.js'
 import { DEFAULT_CACHE_TTLS, DEFAULT_CONNECTION_CONFIG, MIN_PREKEY_COUNT } from '../../Defaults'
 import { type AuthenticationState, type WACallEvent, type WAMessage, WAMessageStubType } from '../../Types'
 import type { ILogger } from '../../Utils/logger'
@@ -56,6 +57,7 @@ jest.unstable_mockModule('../../Socket/messages-send', () => ({
 	}))
 }))
 
+const { makeMessagesSocket } = await import('../../Socket/messages-send')
 const { makeMessagesRecvSocket } = await import('../../Socket/messages-recv')
 const { MISSING_KEYS_ERROR_TEXT } = await import('../../Utils/decode-wa-message')
 
@@ -702,4 +704,188 @@ describe('handleCall (callOfferCache retention across accept & terminal cleanup)
 			expect(await callOfferCache.get(callId)).toBeUndefined()
 		}
 	)
+})
+
+describe('handleMessage secret-edit PDO & fromMe 1:1 sender receipt regressions (Caveats #1 & #3)', () => {
+	const sendReceiptMock = jest.fn(async () => undefined)
+	const sendPdoMock = jest.fn(async () => 'PDO_REQ_1')
+	const storeLidPnMock = jest.fn(async () => [])
+	const migrateSessionMock = jest.fn(async () => undefined)
+	const getPnForLidMock = jest.fn(async () => null)
+
+	afterEach(() => {
+		jest.useRealTimers()
+	})
+
+	const setupFullMessageSocket = (getMessage: (key: proto.IMessageKey) => Promise<proto.IMessage | undefined>) => {
+		sendNode.mockClear()
+		upsertMessage.mockClear()
+		mockWsOn.mockClear()
+		sendReceiptMock.mockClear()
+		sendPdoMock.mockClear()
+		storeLidPnMock.mockClear()
+		migrateSessionMock.mockClear()
+		getPnForLidMock.mockClear()
+
+		const logger = makeLogger()
+		const placeholderResendCache = new SimpleTTLLRUCache<Partial<WAMessage> | true>({ max: 100, ttlMs: 60_000 })
+		;(makeMessagesSocket as unknown as jest.Mock).mockImplementationOnce(() => ({
+			authState,
+			sendNode,
+			sendReceipt: sendReceiptMock,
+			sendPeerDataOperationMessage: sendPdoMock,
+			placeholderResendCache,
+			uploadPreKeys,
+			assertSessions,
+			onUnexpectedError,
+			upsertMessage,
+			messageMutex: { mutex: <T>(_key: string, fn: () => Promise<T>) => fn() },
+			notificationMutex: { mutex: <T>(fn: () => Promise<T>) => fn() },
+			ws: { isOpen: true, on: mockWsOn },
+			ev: { on: jest.fn(), emit: evEmit, buffer: jest.fn(), flush: jest.fn(), flushIfIdle: jest.fn() },
+			registerSocketEndHandler: jest.fn(),
+			signalRepository: {
+				lidMapping: {
+					getLIDForPN: jest.fn(async () => 'other@lid'),
+					getPNForLID: getPnForLidMock,
+					storeLIDPNMappings: storeLidPnMock
+				},
+				migrateSession: migrateSessionMock,
+				decryptMessage: mockDecryptMessage,
+				injectE2ESession: jest.fn(),
+				validateSession
+			}
+		}))
+
+		makeMessagesRecvSocket({
+			...DEFAULT_CONNECTION_CONFIG,
+			logger,
+			getMessage,
+			auth: authState as unknown as AuthenticationState
+		})
+		const onMessage = mockWsOn.mock.calls.find(c => c[0] === 'CB:message')![1] as (node: BinaryNode) => Promise<void>
+		return { onMessage, placeholderResendCache }
+	}
+
+	const encodeSecretEditPlaintext = (targetMessageKey: proto.IMessageKey): BinaryNode => ({
+		tag: 'plaintext',
+		attrs: {},
+		content: proto.Message.encode({
+			secretEncryptedMessage: {
+				targetMessageKey,
+				secretEncType: proto.Message.SecretEncryptedMessage.SecretEncType.MESSAGE_EDIT,
+				encIv: new Uint8Array(12),
+				encPayload: new Uint8Array(32)
+			}
+		}).finish()
+	})
+
+	it('requests PDO resend with edit stanza id, normalized target remoteJid, cloned msgData, and no tag-4 participant on fromMe 1:1 secret edit', async () => {
+		jest.useFakeTimers()
+		const { onMessage, placeholderResendCache } = setupFullMessageSocket(async () => undefined)
+
+		await onMessage({
+			tag: 'message',
+			attrs: { id: 'EDIT_STANZA_1', from: 'me:4@lid', notify: 'Self', t: '1700003000' },
+			content: [
+				encodeSecretEditPlaintext({
+					remoteJid: '240492449116339:5@lid',
+					fromMe: true,
+					id: 'ORIG_TARGET_1'
+				})
+			]
+		})
+
+		const cached = (await placeholderResendCache.get('EDIT_STANZA_1')) as Partial<WAMessage>
+		expect(cached).toBeDefined()
+		// Cloned msgData.key retains pre-cleanMessage device JID even after cleanMessage mutated msg.key
+		expect(cached.key?.remoteJid).toBe('me:4@lid')
+		expect(upsertMessage.mock.calls[0]?.[0].key.remoteJid).toBe('me@lid')
+
+		await jest.advanceTimersByTimeAsync(2000)
+		expect(sendPdoMock).toHaveBeenCalledTimes(1)
+		const pdoArg = (sendPdoMock.mock.calls[0] as unknown[])[0] as proto.Message.IPeerDataOperationRequestMessage
+		const sentKey = pdoArg.placeholderMessageResendRequest?.[0]?.messageKey!
+		expect(sentKey.id).toBe('EDIT_STANZA_1')
+		expect(sentKey.remoteJid).toBe('240492449116339@lid')
+		expect(sentKey.fromMe).toBe(true)
+		expect(sentKey.participant).toBeUndefined()
+		expect(
+			Object.prototype.hasOwnProperty.call(
+				proto.MessageKey.decode(proto.MessageKey.encode(sentKey).finish()),
+				'participant'
+			)
+		).toBe(false)
+
+		await jest.advanceTimersByTimeAsync(8000)
+		placeholderResendCache.close()
+	})
+
+	it('uses msg.key.remoteJid (never targetMessageKey me@lid) on !fromMe 1:1 incoming secret edit and includes normalized participant on group edit', async () => {
+		jest.useFakeTimers()
+		const { onMessage, placeholderResendCache } = setupFullMessageSocket(async () => undefined)
+
+		await onMessage({
+			tag: 'message',
+			attrs: { id: 'PEER_EDIT_1', from: '208426307182752:3@lid', t: '1700003100' },
+			content: [encodeSecretEditPlaintext({ remoteJid: 'me:9@lid', fromMe: true, id: 'PEER_ORIG_1' })]
+		})
+		await onMessage({
+			tag: 'message',
+			attrs: {
+				id: 'GRP_EDIT_1',
+				from: '120363012345678901@g.us',
+				participant: '999888777666555:7@lid',
+				t: '1700003101'
+			},
+			content: [encodeSecretEditPlaintext({ remoteJid: '120363012345678901@g.us', fromMe: false, id: 'GRP_ORIG_1' })]
+		})
+
+		await jest.advanceTimersByTimeAsync(2000)
+		expect(sendPdoMock).toHaveBeenCalledTimes(2)
+		const peerSentKey = ((sendPdoMock.mock.calls[0] as unknown[])[0] as proto.Message.IPeerDataOperationRequestMessage)
+			.placeholderMessageResendRequest?.[0]?.messageKey!
+		expect(peerSentKey).toEqual({
+			id: 'PEER_EDIT_1',
+			remoteJid: '208426307182752@lid',
+			fromMe: false
+		})
+
+		const groupSentKey = ((sendPdoMock.mock.calls[1] as unknown[])[0] as proto.Message.IPeerDataOperationRequestMessage)
+			.placeholderMessageResendRequest?.[0]?.messageKey!
+		expect(groupSentKey).toEqual({
+			id: 'GRP_EDIT_1',
+			remoteJid: '120363012345678901@g.us',
+			fromMe: false,
+			participant: '999888777666555@lid'
+		})
+
+		await jest.advanceTimersByTimeAsync(8000)
+		placeholderResendCache.close()
+	})
+
+	it('skips PDO resend when targetMsg has messageSecret and never copies peer remoteJidAlt device onto fromMe sender receipt author', async () => {
+		const { onMessage, placeholderResendCache } = setupFullMessageSocket(async () => ({
+			conversation: 'orig',
+			messageContextInfo: { messageSecret: new Uint8Array(32).fill(7) }
+		}))
+
+		await onMessage({
+			tag: 'message',
+			attrs: {
+				id: 'OUT_DM_RECEIPT_1',
+				from: 'me@lid',
+				recipient: '222222222222222@lid',
+				recipient_pn: '5511888888888:77@s.whatsapp.net',
+				t: '1700003200'
+			},
+			content: [encodeSecretEditPlaintext({ remoteJid: '222222222222222@lid', fromMe: true, id: 'ORIG_OK_1' })]
+		})
+
+		expect(sendPdoMock).not.toHaveBeenCalled()
+		expect(storeLidPnMock).toHaveBeenCalledWith([{ lid: '222222222222222@lid', pn: '5511888888888:77@s.whatsapp.net' }])
+		// Peer device :77 on remoteJidAlt MUST NOT leak onto our bare author 'me@lid'
+		expect(sendReceiptMock).toHaveBeenCalledWith('222222222222222@lid', 'me@lid', ['OUT_DM_RECEIPT_1'], 'sender')
+		placeholderResendCache.close()
+	})
 })
